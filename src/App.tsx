@@ -50,9 +50,9 @@ export const AppContent: React.FC = () => {
   const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('distributor_desktop_sidebar_open');
-      return saved === null ? true : saved === 'true';
+      return saved === null ? false : saved === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const [activeInvoiceOrder, setActiveInvoiceOrder] = useState<Order | null>(null);

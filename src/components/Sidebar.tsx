@@ -52,7 +52,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTabChange,
   isOpen = false,
   onClose,
-  isDesktopOpen = true,
+  isDesktopOpen = false,
   onToggleDesktop,
   currentUser,
   onLogout
