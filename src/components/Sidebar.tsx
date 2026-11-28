@@ -30,6 +30,8 @@ interface SidebarProps {
   onTabChange: (tab: string) => void;
   isOpen?: boolean;
   onClose?: () => void;
+  isDesktopOpen?: boolean;
+  onToggleDesktop?: () => void;
   currentUser?: User | null;
   onLogout?: () => void;
 }
@@ -50,6 +52,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTabChange,
   isOpen = false,
   onClose,
+  isDesktopOpen = true,
+  onToggleDesktop,
   currentUser,
   onLogout
 }) => {
@@ -137,16 +141,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
 
-          {/* Close button for mobile drawer */}
-          {onClose && (
-            <button
-              onClick={onClose}
-              className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 md:hidden transition-colors"
-              aria-label="Close Navigation"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          )}
+          {/* Close button for mobile drawer & desktop collapse */}
+          <div className="flex items-center gap-1">
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 md:hidden transition-colors cursor-pointer"
+                aria-label="Close Navigation"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
+            {onToggleDesktop && (
+              <button
+                type="button"
+                onClick={onToggleDesktop}
+                className="hidden md:inline-flex p-2 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
+                title="Close Sidebar"
+                aria-label="Close Sidebar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Fleet Route Live Status */}
@@ -260,9 +278,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      {/* Desktop Persistent Sidebar (md and up) - Increased width from w-64 (256px) to w-[295px] */}
-      <aside className="hidden md:flex w-[295px] bg-white border-r border-slate-200/80 flex-col h-screen shrink-0 shadow-2xs">
-        {sidebarContent}
+      {/* Desktop Collapsible Sidebar (md and up) */}
+      <aside
+        className={`hidden md:flex bg-white flex-col h-screen shrink-0 transition-all duration-200 ease-in-out overflow-hidden ${
+          isDesktopOpen
+            ? 'w-[295px] border-r border-slate-200/80 shadow-2xs'
+            : 'w-0 border-r-0'
+        }`}
+        aria-hidden={!isDesktopOpen}
+      >
+        <div className="w-[295px] h-full flex flex-col">
+          {sidebarContent}
+        </div>
       </aside>
 
       {/* Mobile Drawer (under md) */}

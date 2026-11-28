@@ -47,8 +47,26 @@ export const AppContent: React.FC = () => {
 
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState<boolean>(false);
+  const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('distributor_desktop_sidebar_open');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [activeInvoiceOrder, setActiveInvoiceOrder] = useState<Order | null>(null);
   const { currency } = useCurrency();
+
+  const toggleDesktopSidebar = () => {
+    setIsDesktopSidebarOpen(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('distributor_desktop_sidebar_open', String(next));
+      } catch { }
+      return next;
+    });
+  };
 
   const handleLogout = () => {
     localStorage.removeItem('distributor_auth_user');
@@ -102,18 +120,55 @@ export const AppContent: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#F1F3F6] text-[#1D1D1F]">
-      {/* Sidebar Navigation (Desktop persistent, Mobile drawer) */}
+      {/* Sidebar Navigation (Desktop collapsible, Mobile drawer) */}
       <Sidebar
         currentTab={currentTab}
         onTabChange={setCurrentTab}
         isOpen={isMobileDrawerOpen}
         onClose={() => setIsMobileDrawerOpen(false)}
+        isDesktopOpen={isDesktopSidebarOpen}
+        onToggleDesktop={toggleDesktopSidebar}
         currentUser={currentUser}
         onLogout={handleLogout}
       />
 
       {/* Main Work Area */}
       <main className="flex-1 h-screen overflow-hidden flex flex-col min-w-0">
+        {/* Desktop Minimal Top Bar with Hamburger Toggle (md and up) */}
+        <header className="hidden md:flex items-center justify-between px-4 py-2 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shrink-0 z-20">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={toggleDesktopSidebar}
+              className="p-1.5 text-slate-600 hover:text-slate-900 rounded-xl hover:bg-slate-100 transition cursor-pointer"
+              title={isDesktopSidebarOpen ? 'Close Sidebar' : 'Open Sidebar'}
+              aria-label={isDesktopSidebarOpen ? 'Close Sidebar' : 'Open Sidebar'}
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            {!isDesktopSidebarOpen && (
+              <div className="flex items-center gap-2">
+                <div className="w-6 h-6 rounded-lg bg-white p-0.5 border border-[#C59B27]/40 flex items-center justify-center shrink-0">
+                  <img src="/ms-logo.png" alt="M&S Enterprises" className="w-full h-full object-contain" />
+                </div>
+                <span className="font-bold text-slate-900 text-sm tracking-tight">
+                  M&amp;S Enterprises
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-blue-50 text-[#0C3B9B] border border-blue-200/60 font-mono">
+              {CURRENCIES[currency]?.symbol || 'Rs.'}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/60 px-2 py-0.5 rounded-lg">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              Online
+            </span>
+          </div>
+        </header>
+
         {/* Mobile Top App Bar (visible on md:hidden) */}
         <header className="md:hidden bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 py-3 flex items-center justify-between shrink-0 z-20">
           <div className="flex items-center gap-2.5">
