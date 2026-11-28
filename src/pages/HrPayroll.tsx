@@ -16,9 +16,11 @@ import {
   Trash2,
   Edit,
   RefreshCw,
-  Sparkles
+  Sparkles,
+  Clock
 } from 'lucide-react';
 import { HrService, LorryService } from '../services/api';
+import { LiveSyncService } from '../services/liveSync';
 import {
   Employee,
   SalaryAdvance,
@@ -80,6 +82,32 @@ export const HrPayroll: React.FC = () => {
   const [isAdvanceModalOpen, setIsAdvanceModalOpen] = useState(false);
   const [isRunPayrollModalOpen, setIsRunPayrollModalOpen] = useState(false);
   const [syncingStaff, setSyncingStaff] = useState(false);
+
+  // Staff-Wise Monthly Timesheet Modal State
+  const [timesheetModal, setTimesheetModal] = useState<{
+    employee: Employee;
+    month: number;
+    year: number;
+    loading: boolean;
+    records: Array<{
+      id: string;
+      date: string;
+      status: string;
+      checkInTime: string;
+      checkOutTime: string;
+      dutyHours: number;
+      otHours: number;
+      notes: string;
+    }>;
+    summary: {
+      presentDays: number;
+      halfDays: number;
+      absentDays: number;
+      leaveDays: number;
+      totalDutyHours: number;
+      totalOtHours: number;
+    } | null;
+  } | null>(null);
 
   // Load summary and initial data
   const loadSummary = async () => {
@@ -192,6 +220,42 @@ export const HrPayroll: React.FC = () => {
     }
   }, [activeTab, attendanceDate, payrollMonth, payrollYear, employees.length]);
 
+  // Live auto-refresh when Reps check in/out or create bills on mobile
+  useEffect(() => {
+    const unsubscribe = LiveSyncService.subscribe((ev) => {
+      if (activeTab === 'attendance' && (ev.scope === 'hr' || ev.scope === 'orders' || ev.scope === 'general' || ev.scope === 'catchup')) {
+        loadAttendance(attendanceDate);
+        loadSummary();
+      }
+    });
+    return unsubscribe;
+  }, [activeTab, attendanceDate]);
+
+  const openStaffTimesheet = async (emp: Employee, m = payrollMonth, y = payrollYear) => {
+    setTimesheetModal({
+      employee: emp,
+      month: m,
+      year: y,
+      loading: true,
+      records: [],
+      summary: null
+    });
+    try {
+      const data = await HrService.getStaffAttendanceHistory(emp.id, m, y);
+      setTimesheetModal({
+        employee: emp,
+        month: data.month,
+        year: data.year,
+        loading: false,
+        records: data.records,
+        summary: data.summary
+      });
+    } catch (e) {
+      console.error('Failed to load staff timesheet', e);
+      setTimesheetModal(prev => (prev ? { ...prev, loading: false } : null));
+    }
+  };
+
   // Filtered employees
   const filteredEmployees = useMemo(() => {
     return employees.filter((emp) => {
@@ -209,10 +273,22 @@ export const HrPayroll: React.FC = () => {
   }, [employees, empSearch, selectedDept]);
 
   // Attendance helpers
+  const calcDutyHrsLocal = (inT?: string, outT?: string): number => {
+    if (!inT || !outT) return 0;
+    const [inH, inM] = inT.split(':').map(Number);
+    const [outH, outM] = outT.split(':').map(Number);
+    if (isNaN(inH) || isNaN(outH)) return 0;
+    const inMins = inH * 60 + (inM || 0);
+    const outMins = outH * 60 + (outM || 0);
+    const diff = outMins >= inMins ? outMins - inMins : outMins + 24 * 60 - inMins;
+    return Math.round((diff / 60) * 100) / 100;
+  };
+
   const handleSetAttendanceStatus = (empId: string, status: AttendanceStatus) => {
     setAttendanceMap((prev) => ({
       ...prev,
       [empId]: {
+        ...prev[empId],
         status,
         otHours: prev[empId]?.otHours || 0,
         notes: prev[empId]?.notes || ''
@@ -220,10 +296,27 @@ export const HrPayroll: React.FC = () => {
     }));
   };
 
+  const handleSetAttendanceTime = (empId: string, field: 'checkInTime' | 'checkOutTime', value: string) => {
+    setAttendanceMap((prev) => {
+      const cur = prev[empId] || { status: 'PRESENT', otHours: 0, notes: '' };
+      const nextIn = field === 'checkInTime' ? value : cur.checkInTime;
+      const nextOut = field === 'checkOutTime' ? value : cur.checkOutTime;
+      return {
+        ...prev,
+        [empId]: {
+          ...cur,
+          [field]: value || undefined,
+          dutyHours: calcDutyHrsLocal(nextIn, nextOut)
+        }
+      };
+    });
+  };
+
   const handleSetOtHours = (empId: string, otHours: number) => {
     setAttendanceMap((prev) => ({
       ...prev,
       [empId]: {
+        ...prev[empId],
         status: prev[empId]?.status || 'PRESENT',
         otHours: Math.max(0, otHours),
         notes: prev[empId]?.notes || ''
@@ -232,9 +325,10 @@ export const HrPayroll: React.FC = () => {
   };
 
   const handleMarkAllPresent = () => {
-    const updated: Record<string, { status: AttendanceStatus; otHours: number; notes: string }> = {};
+    const updated: Record<string, { status: AttendanceStatus; otHours: number; notes: string; checkInTime?: string; checkOutTime?: string; dutyHours?: number }> = {};
     employees.filter((e) => e.status === 'ACTIVE').forEach((emp) => {
       updated[emp.id] = {
+        ...attendanceMap[emp.id],
         status: 'PRESENT',
         otHours: attendanceMap[emp.id]?.otHours || 0,
         notes: attendanceMap[emp.id]?.notes || ''
@@ -252,6 +346,8 @@ export const HrPayroll: React.FC = () => {
         return {
           employeeId: emp.id,
           status: data.status,
+          checkInTime: data.checkInTime || undefined,
+          checkOutTime: data.checkOutTime || undefined,
           otHours: data.otHours,
           notes: data.notes
         };
@@ -750,10 +846,20 @@ export const HrPayroll: React.FC = () => {
                       return (
                         <tr key={emp.id} className="hover:bg-slate-50/60 transition">
                           <td className="py-3 px-4">
-                            <span className="font-bold text-slate-900 text-sm">{emp.fullName}</span>
-                            <span className="text-slate-400 text-[11px] block font-mono">
-                              {emp.employeeNumber} &bull; {emp.designation}
-                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openStaffTimesheet(emp)}
+                              className="text-left group cursor-pointer"
+                              title="View monthly In/Out timesheet for this staff member"
+                            >
+                              <span className="font-bold text-slate-900 text-sm group-hover:text-[#0071E3] transition flex items-center gap-1.5">
+                                <span>{emp.fullName}</span>
+                                <Clock className="w-3 h-3 text-slate-300 group-hover:text-[#0071E3] transition" />
+                              </span>
+                              <span className="text-slate-400 text-[11px] block font-mono">
+                                {emp.employeeNumber} &bull; {emp.designation}
+                              </span>
+                            </button>
                           </td>
                           <td className="py-3 px-4 text-slate-500">
                             {emp.department === 'SALES_FLEET'
@@ -798,24 +904,34 @@ export const HrPayroll: React.FC = () => {
                             </div>
                           </td>
                           <td className="py-3 px-4 text-center">
-                            {entry.checkInTime ? (
-                              <div className="inline-flex flex-col items-center">
-                                <div className="flex items-center gap-1 text-[11px] font-bold text-slate-800">
-                                  <span className="text-emerald-600">In: {entry.checkInTime}</span>
-                                  <span>•</span>
-                                  <span className={entry.checkOutTime ? 'text-blue-600' : 'text-amber-500 animate-pulse'}>
-                                    {entry.checkOutTime ? `Out: ${entry.checkOutTime}` : 'Active'}
-                                  </span>
-                                </div>
-                                {entry.dutyHours ? (
-                                  <span className="text-[10px] text-slate-500 font-mono mt-0.5">
-                                    {entry.dutyHours.toFixed(1)} hrs total
-                                  </span>
-                                ) : null}
+                            <div className="inline-flex flex-col items-center gap-1">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="time"
+                                  value={entry.checkInTime || ''}
+                                  onChange={(e) => handleSetAttendanceTime(emp.id, 'checkInTime', e.target.value)}
+                                  className="px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono font-semibold text-emerald-700 focus:outline-none focus:ring-2 focus:ring-[#0071E3]/20"
+                                  title="Check-In Time"
+                                />
+                                <span className="text-slate-300 text-xs">–</span>
+                                <input
+                                  type="time"
+                                  value={entry.checkOutTime || ''}
+                                  onChange={(e) => handleSetAttendanceTime(emp.id, 'checkOutTime', e.target.value)}
+                                  className="px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono font-semibold text-blue-700 focus:outline-none focus:ring-2 focus:ring-[#0071E3]/20"
+                                  title="Check-Out Time"
+                                />
                               </div>
-                            ) : (
-                              <span className="text-[11px] text-slate-400 font-normal italic">Manual</span>
-                            )}
+                              {entry.dutyHours ? (
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  {entry.dutyHours.toFixed(1)} hrs duty
+                                </span>
+                              ) : entry.checkInTime && !entry.checkOutTime ? (
+                                <span className="text-[10px] text-amber-600 font-semibold">
+                                  Shift Active
+                                </span>
+                              ) : null}
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-center">
                             <div className="inline-flex items-center gap-1.5">
@@ -1165,6 +1281,139 @@ export const HrPayroll: React.FC = () => {
           payroll={activePayslip}
           onClose={() => setActivePayslip(null)}
         />
+      )}
+
+      {/* ---------------------------------------------------- */}
+      {/* MODAL: STAFF-WISE MONTHLY TIMESHEET */}
+      {/* ---------------------------------------------------- */}
+      {timesheetModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn">
+          <div className="bg-white w-full max-w-2xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  {timesheetModal.employee.fullName} — Monthly Timesheet
+                </h3>
+                <p className="text-[11px] text-slate-500 font-mono mt-0.5">
+                  {timesheetModal.employee.employeeNumber} • {timesheetModal.employee.designation}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={timesheetModal.month}
+                  onChange={(e) => openStaffTimesheet(timesheetModal.employee, Number(e.target.value), timesheetModal.year)}
+                  className="bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-slate-700"
+                >
+                  {MONTH_NAMES.map((m, idx) => (
+                    <option key={m} value={idx + 1}>{m}</option>
+                  ))}
+                </select>
+                <select
+                  value={timesheetModal.year}
+                  onChange={(e) => openStaffTimesheet(timesheetModal.employee, timesheetModal.month, Number(e.target.value))}
+                  className="bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-slate-700 font-mono"
+                >
+                  {[2025, 2026, 2027].map(y => (
+                    <option key={y} value={y}>{y}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setTimesheetModal(null)}
+                  className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {timesheetModal.summary && (
+              <div className="grid grid-cols-5 gap-2 px-5 py-3 bg-slate-50/40 border-b border-slate-100 text-center">
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Present</span>
+                  <span className="text-sm font-extrabold font-mono text-emerald-600">{timesheetModal.summary.presentDays}</span>
+                </div>
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Half Day</span>
+                  <span className="text-sm font-extrabold font-mono text-amber-600">{timesheetModal.summary.halfDays}</span>
+                </div>
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Absent</span>
+                  <span className="text-sm font-extrabold font-mono text-rose-600">{timesheetModal.summary.absentDays}</span>
+                </div>
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Duty Hrs</span>
+                  <span className="text-sm font-extrabold font-mono text-slate-900">{timesheetModal.summary.totalDutyHours}h</span>
+                </div>
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">OT Hrs</span>
+                  <span className="text-sm font-extrabold font-mono text-blue-600">{timesheetModal.summary.totalOtHours}h</span>
+                </div>
+              </div>
+            )}
+
+            <div className="p-5 overflow-y-auto flex-1">
+              {timesheetModal.loading ? (
+                <div className="py-10 text-center text-xs text-slate-400">Loading timesheet...</div>
+              ) : timesheetModal.records.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  No attendance records logged for {MONTH_NAMES[timesheetModal.month - 1]} {timesheetModal.year}.
+                </div>
+              ) : (
+                <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">
+                      <tr>
+                        <th className="py-2.5 px-3">Date</th>
+                        <th className="py-2.5 px-3 text-center">Status</th>
+                        <th className="py-2.5 px-3 text-center">Check In</th>
+                        <th className="py-2.5 px-3 text-center">Check Out</th>
+                        <th className="py-2.5 px-3 text-right">Duty</th>
+                        <th className="py-2.5 px-3 text-right">OT</th>
+                        <th className="py-2.5 px-3">Notes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {timesheetModal.records.map(r => (
+                        <tr key={r.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-3 font-mono font-semibold text-slate-800">{r.date}</td>
+                          <td className="py-2.5 px-3 text-center">
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                              r.status === 'PRESENT'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : r.status === 'HALF_DAY'
+                                ? 'bg-amber-50 text-amber-700'
+                                : r.status === 'ABSENT'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-indigo-50 text-indigo-700'
+                            }`}>
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">
+                            {r.checkInTime || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-blue-700">
+                            {r.checkOutTime || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                            {r.dutyHours ? `${r.dutyHours.toFixed(1)}h` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono text-blue-600 font-semibold">
+                            {r.otHours ? `${r.otHours.toFixed(1)}h` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-[11px] text-slate-500 truncate max-w-[160px]" title={r.notes}>
+                            {r.notes || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

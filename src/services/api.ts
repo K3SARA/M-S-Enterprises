@@ -531,9 +531,33 @@ export const HrService = {
   // Attendance
   getAttendance: (params?: { date?: string; startDate?: string; endDate?: string; employeeId?: string; department?: string }) =>
     api.get<{ date: string; attendances: any[]; summary: any } | Attendance[]>('/hr/attendance', { params }).then(r => r.data),
+  getStaffAttendanceHistory: (employeeId: string, month?: number, year?: number) =>
+    api.get<{
+      employee: Employee;
+      month: number;
+      year: number;
+      records: Array<{
+        id: string;
+        date: string;
+        status: string;
+        checkInTime: string;
+        checkOutTime: string;
+        dutyHours: number;
+        otHours: number;
+        notes: string;
+      }>;
+      summary: {
+        presentDays: number;
+        halfDays: number;
+        absentDays: number;
+        leaveDays: number;
+        totalDutyHours: number;
+        totalOtHours: number;
+      };
+    }>(`/hr/attendance/staff/${employeeId}`, { params: { month, year } }).then(r => r.data),
   saveAttendance: (data: { employeeId: string; date: string; status: string; checkInTime?: string; checkOutTime?: string; otHours?: number; notes?: string }) =>
     api.post<Attendance>('/hr/attendance', data).then(r => r.data),
-  bulkAttendance: (data: { records: Array<{ employeeId: string; status: string; otHours?: number; notes?: string }>; date: string }) =>
+  bulkAttendance: (data: { records: Array<{ employeeId: string; status: string; checkInTime?: string; checkOutTime?: string; otHours?: number; notes?: string }>; date: string }) =>
     api.post<{ success: boolean; count: number }>('/hr/attendance/bulk', data).then(r => r.data),
 
   // Salary Advances

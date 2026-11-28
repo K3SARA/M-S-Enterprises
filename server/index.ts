@@ -10837,14 +10837,33 @@ app.delete('/api/hr/employees/:id', async (req: Request, res: Response) => {
 });
 
 // 12.2 DAILY ATTENDANCE
+function getSriLankaDayBounds(dateInput?: string) {
+  let dateStr = '';
+  if (dateInput && /^\d{4}-\d{2}-\d{2}/.test(dateInput.trim())) {
+    dateStr = dateInput.trim().slice(0, 10);
+  } else {
+    dateStr = getSriLankaNow().dateStr;
+  }
+  const startOfDay = new Date(`${dateStr}T00:00:00.000+05:30`);
+  const endOfDay = new Date(`${dateStr}T23:59:59.999+05:30`);
+  return { dateStr, startOfDay, endOfDay };
+}
+
+function computeDutyHours(checkInTime?: string | null, checkOutTime?: string | null): number {
+  if (!checkInTime || !checkOutTime) return 0;
+  const [inH, inM] = checkInTime.split(':').map(Number);
+  const [outH, outM] = checkOutTime.split(':').map(Number);
+  if (isNaN(inH) || isNaN(outH)) return 0;
+  const inMins = inH * 60 + (inM || 0);
+  const outMins = outH * 60 + (outM || 0);
+  const diff = outMins >= inMins ? outMins - inMins : outMins + 24 * 60 - inMins;
+  return Math.round((diff / 60) * 100) / 100;
+}
+
 app.get('/api/hr/attendance', async (req: Request, res: Response) => {
   try {
     const { date } = req.query;
-    const targetDate = date ? new Date(date as string) : new Date();
-    targetDate.setHours(0, 0, 0, 0);
-
-    const nextDate = new Date(targetDate);
-    nextDate.setDate(nextDate.getDate() + 1);
+    const { dateStr, startOfDay, endOfDay } = getSriLankaDayBounds(date as string | undefined);
 
     const [activeEmployees, attendances] = await Promise.all([
       prisma.employee.findMany({
@@ -10854,8 +10873,8 @@ app.get('/api/hr/attendance', async (req: Request, res: Response) => {
       prisma.attendance.findMany({
         where: {
           date: {
-            gte: targetDate,
-            lt: nextDate
+            gte: startOfDay,
+            lte: endOfDay
           }
         },
         include: { employee: true }
@@ -10870,17 +10889,18 @@ app.get('/api/hr/attendance', async (req: Request, res: Response) => {
         employeeId: emp.id,
         employee: emp,
         attendanceId: record?.id || null,
-        date: targetDate.toISOString(),
+        date: dateStr,
         status: record?.status || 'PRESENT',
         checkInTime: record?.checkInTime || '',
         checkOutTime: record?.checkOutTime || '',
+        dutyHours: record?.dutyHours || computeDutyHours(record?.checkInTime, record?.checkOutTime),
         otHours: record?.otHours || 0.0,
         notes: record?.notes || ''
       };
     });
 
     res.json({
-      date: targetDate.toISOString(),
+      date: dateStr,
       attendances: merged,
       summary: {
         total: activeEmployees.length,
@@ -10896,6 +10916,73 @@ app.get('/api/hr/attendance', async (req: Request, res: Response) => {
   }
 });
 
+// Staff-wise monthly attendance history (times & status per day)
+app.get('/api/hr/attendance/staff/:employeeId', async (req: Request, res: Response) => {
+  try {
+    const { employeeId } = req.params;
+    const lkNow = getSriLankaNow();
+    const [defY, defM] = lkNow.dateStr.split('-').map(Number);
+    const month = parseInt(req.query.month as string, 10) || defM;
+    const year = parseInt(req.query.year as string, 10) || defY;
+
+    const mStr = String(month).padStart(2, '0');
+    const lastDay = new Date(year, month, 0).getDate();
+    const startOfMonth = new Date(`${year}-${mStr}-01T00:00:00.000+05:30`);
+    const endOfMonth = new Date(`${year}-${mStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999+05:30`);
+
+    const [employee, records] = await Promise.all([
+      prisma.employee.findUnique({ where: { id: employeeId } }),
+      prisma.attendance.findMany({
+        where: {
+          employeeId,
+          date: { gte: startOfMonth, lte: endOfMonth }
+        },
+        orderBy: { date: 'desc' }
+      })
+    ]);
+
+    if (!employee) {
+      return res.status(404).json({ error: 'Employee not found.' });
+    }
+
+    const formatted = records.map((r: any) => {
+      const dStr = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Colombo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(new Date(r.date));
+      return {
+        id: r.id,
+        date: dStr,
+        status: r.status,
+        checkInTime: r.checkInTime || '',
+        checkOutTime: r.checkOutTime || '',
+        dutyHours: r.dutyHours || computeDutyHours(r.checkInTime, r.checkOutTime),
+        otHours: r.otHours || 0,
+        notes: r.notes || ''
+      };
+    });
+
+    res.json({
+      employee,
+      month,
+      year,
+      records: formatted,
+      summary: {
+        presentDays: formatted.filter((r: any) => r.status === 'PRESENT').length,
+        halfDays: formatted.filter((r: any) => r.status === 'HALF_DAY').length,
+        absentDays: formatted.filter((r: any) => r.status === 'ABSENT').length,
+        leaveDays: formatted.filter((r: any) => r.status === 'LEAVE').length,
+        totalDutyHours: Math.round(formatted.reduce((s: number, r: any) => s + (r.dutyHours || 0), 0) * 10) / 10,
+        totalOtHours: Math.round(formatted.reduce((s: number, r: any) => s + (r.otHours || 0), 0) * 10) / 10
+      }
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.post('/api/hr/attendance', async (req: Request, res: Response) => {
   try {
     const { employeeId, date, status, checkInTime, checkOutTime, otHours, notes } = req.body;
@@ -10904,8 +10991,8 @@ app.post('/api/hr/attendance', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Employee ID is required.' });
     }
 
-    const attendanceDate = date ? new Date(date) : new Date();
-    attendanceDate.setHours(0, 0, 0, 0);
+    const { startOfDay: attendanceDate } = getSriLankaDayBounds(date);
+    const dutyHours = computeDutyHours(checkInTime, checkOutTime);
 
     const record = await prisma.attendance.upsert({
       where: {
@@ -10918,6 +11005,7 @@ app.post('/api/hr/attendance', async (req: Request, res: Response) => {
         status: status || 'PRESENT',
         checkInTime: checkInTime || null,
         checkOutTime: checkOutTime || null,
+        dutyHours,
         otHours: parseFloat(otHours) || 0.0,
         notes: notes !== undefined ? notes : undefined
       },
@@ -10927,6 +11015,7 @@ app.post('/api/hr/attendance', async (req: Request, res: Response) => {
         status: status || 'PRESENT',
         checkInTime: checkInTime || null,
         checkOutTime: checkOutTime || null,
+        dutyHours,
         otHours: parseFloat(otHours) || 0.0,
         notes: notes || null
       },
@@ -10942,8 +11031,7 @@ app.post('/api/hr/attendance', async (req: Request, res: Response) => {
 app.post('/api/hr/attendance/bulk', async (req: Request, res: Response) => {
   try {
     const { date, records, markAllPresent } = req.body;
-    const attendanceDate = date ? new Date(date) : new Date();
-    attendanceDate.setHours(0, 0, 0, 0);
+    const { startOfDay: attendanceDate } = getSriLankaDayBounds(date);
 
     let rowsToProcess = records;
 
@@ -10966,6 +11054,7 @@ app.post('/api/hr/attendance/bulk', async (req: Request, res: Response) => {
     const saved: any[] = [];
     for (const r of rowsToProcess) {
       if (!r.employeeId) continue;
+      const dutyHours = computeDutyHours(r.checkInTime, r.checkOutTime);
       const rec = await prisma.attendance.upsert({
         where: {
           employeeId_date: {
@@ -10977,6 +11066,7 @@ app.post('/api/hr/attendance/bulk', async (req: Request, res: Response) => {
           status: r.status || 'PRESENT',
           checkInTime: r.checkInTime || null,
           checkOutTime: r.checkOutTime || null,
+          dutyHours,
           otHours: parseFloat(r.otHours) || 0.0,
           notes: r.notes || null
         },
@@ -10986,6 +11076,7 @@ app.post('/api/hr/attendance/bulk', async (req: Request, res: Response) => {
           status: r.status || 'PRESENT',
           checkInTime: r.checkInTime || null,
           checkOutTime: r.checkOutTime || null,
+          dutyHours,
           otHours: parseFloat(r.otHours) || 0.0,
           notes: r.notes || null
         }
