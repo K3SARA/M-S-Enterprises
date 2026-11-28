@@ -1372,19 +1372,18 @@ export const HrPayroll: React.FC = () => {
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-50 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">
                       <tr>
-                        <th className="py-2.5 px-3">Date</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
                         <th className="py-2.5 px-3 text-center">Status</th>
-                        <th className="py-2.5 px-3 text-center">Check In</th>
-                        <th className="py-2.5 px-3 text-center">Check Out</th>
+                        <th className="py-2.5 px-3 text-center whitespace-nowrap">Check In</th>
+                        <th className="py-2.5 px-3 text-center whitespace-nowrap">Check Out</th>
                         <th className="py-2.5 px-3 text-right">Duty</th>
                         <th className="py-2.5 px-3 text-right">OT</th>
-                        <th className="py-2.5 px-3">Notes</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {timesheetModal.records.map(r => (
                         <tr key={r.id} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-3 font-mono font-semibold text-slate-800">{r.date}</td>
+                          <td className="py-2.5 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">{r.date}</td>
                           <td className="py-2.5 px-3 text-center">
                             <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
                               r.status === 'PRESENT'
@@ -1398,20 +1397,17 @@ export const HrPayroll: React.FC = () => {
                               {r.status}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700 whitespace-nowrap">
                             {r.checkInTime || '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-center font-mono font-bold text-blue-700">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-blue-700 whitespace-nowrap">
                             {r.checkOutTime || '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                          <td className="py-2.5 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
                             {r.dutyHours ? `${r.dutyHours.toFixed(1)}h` : '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-blue-600 font-semibold">
+                          <td className="py-2.5 px-3 text-right font-mono text-blue-600 font-semibold whitespace-nowrap">
                             {r.otHours ? `${r.otHours.toFixed(1)}h` : '—'}
-                          </td>
-                          <td className="py-2.5 px-3 text-[11px] text-slate-500 truncate max-w-[160px]" title={r.notes}>
-                            {r.notes || '—'}
                           </td>
                         </tr>
                       ))}
