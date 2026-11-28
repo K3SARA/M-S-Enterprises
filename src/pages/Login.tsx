@@ -143,6 +143,12 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
       const user = response.user;
       localStorage.setItem('distributor_auth_user', JSON.stringify(user));
+      try {
+        const rawMap = localStorage.getItem('distributor_offline_users_map');
+        const usersMap = rawMap ? JSON.parse(rawMap) : {};
+        usersMap[user.username.toLowerCase()] = user;
+        localStorage.setItem('distributor_offline_users_map', JSON.stringify(usersMap));
+      } catch { }
       onLoginSuccess(user);
     } catch (err: any) {
       console.error('Login failure:', err);
@@ -157,7 +163,19 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
           return;
         }
 
-        // 2. Check if matches preconfigured offline accounts
+        // 2. Check persistent offline user profiles saved from previous online logins (survives logout)
+        try {
+          const rawMap = localStorage.getItem('distributor_offline_users_map');
+          const usersMap = rawMap ? JSON.parse(rawMap) : {};
+          const savedProfile = usersMap[cleanUser];
+          if (savedProfile) {
+            localStorage.setItem('distributor_auth_user', JSON.stringify(savedProfile));
+            onLoginSuccess(savedProfile);
+            return;
+          }
+        } catch { }
+
+        // 3. Check if matches preconfigured offline accounts
         const matchedAccount = DEFAULT_OFFLINE_ACCOUNTS[cleanUser];
         if (matchedAccount && matchedAccount.password === cleanPass) {
           localStorage.setItem('distributor_auth_user', JSON.stringify(matchedAccount.user));

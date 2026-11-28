@@ -942,36 +942,57 @@ export const RepBilling: React.FC<RepBillingProps> = ({
       setProducts(activeProducts);
       setLorries(lorryList);
 
+      const resolvedLorryId =
+        initialLorryId && lorryList.some(l => l.id === initialLorryId)
+          ? initialLorryId
+          : selectedLorryId && lorryList.some(l => l.id === selectedLorryId)
+            ? selectedLorryId
+            : lorryList[0]?.id || '';
+
+      const resolvedLorryObj = lorryList.find(l => l.id === resolvedLorryId);
+      const freshStockMap = new Map<string, { stock: number; freeStock: number }>();
+      if (resolvedLorryObj && Array.isArray(resolvedLorryObj.lorryStocks)) {
+        resolvedLorryObj.lorryStocks.forEach(s => {
+          freshStockMap.set(String(s.productId), {
+            stock: Number(s.quantity) || 0,
+            freeStock: Number(s.freeQuantity) || 0
+          });
+        });
+      }
+
       // Save to offline cache
       OfflineSyncService.cacheRepData({
         customers: custList,
         products: activeProducts,
         lorries: lorryList,
-        lorryStockMap
+        lorryStockMap: freshStockMap
       });
 
-      if (initialLorryId && lorryList.some(l => l.id === initialLorryId)) {
-        setSelectedLorryId(initialLorryId);
-        loadTargets(initialLorryId);
-        const l = lorryList.find(x => x.id === initialLorryId);
-        if (l) loadOptimizedRoute(l);
-      } else if (lorryList.length > 0 && !selectedLorryId) {
-        setSelectedLorryId(lorryList[0].id);
-        loadTargets(lorryList[0].id);
-        loadOptimizedRoute(lorryList[0]);
+      if (resolvedLorryId) {
+        setSelectedLorryId(resolvedLorryId);
+        loadTargets(resolvedLorryId);
+        if (resolvedLorryObj) loadOptimizedRoute(resolvedLorryObj);
       } else {
         loadTargets();
       }
     } catch (err) {
       console.error('Failed to load rep billing data from server, falling back to offline cache:', err);
       const cached = OfflineSyncService.getCachedRepData();
-      if (cached && cached.customers?.length > 0) {
-        setCustomers(cached.customers);
-        setProducts(cached.products);
-        setLorries(cached.lorries);
-        if (cached.lorries.length > 0 && !selectedLorryId) {
-          setSelectedLorryId(cached.lorries[0].id);
+      if (cached && (cached.customers?.length > 0 || cached.lorries?.length > 0 || cached.products?.length > 0)) {
+        setCustomers(cached.customers || []);
+        setProducts(cached.products || []);
+        setLorries(cached.lorries || []);
+
+        if (cached.lorries && cached.lorries.length > 0) {
+          const validLorryId =
+            initialLorryId && cached.lorries.some(l => l.id === initialLorryId)
+              ? initialLorryId
+              : selectedLorryId && cached.lorries.some(l => l.id === selectedLorryId)
+                ? selectedLorryId
+                : cached.lorries[0].id;
+          setSelectedLorryId(validLorryId);
         }
+
         setAutoCheckinToast('📶 Working offline — Using saved lorry stock & customer data');
         setTimeout(() => setAutoCheckinToast(null), 4000);
       }
