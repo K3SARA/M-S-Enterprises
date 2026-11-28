@@ -527,9 +527,11 @@ export const Cheques: React.FC<ChequesProps> = ({ onViewInvoice }) => {
                         <div className="font-bold text-slate-900">
                           {chq.customer?.name || 'Walk-in Customer'}
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          {chq.customer?.code} {chq.customer?.companyName ? `• ${chq.customer.companyName}` : ''}
-                        </div>
+                        {chq.customer?.companyName && (
+                          <div className="text-[11px] text-slate-500">
+                            {chq.customer.companyName}
+                          </div>
+                        )}
                         {chq.customer?.route && (
                           <span className="inline-block text-[10px] px-1.5 py-0.2 bg-slate-100 text-slate-600 rounded font-medium mt-0.5">
                             📍 {chq.customer.route.name}
