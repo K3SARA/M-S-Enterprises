@@ -10945,6 +10945,30 @@ app.get('/api/hr/attendance/staff/:employeeId', async (req: Request, res: Respon
       return res.status(404).json({ error: 'Employee not found.' });
     }
 
+    let effectiveLorryId = employee.lorryId || null;
+    if (!effectiveLorryId && employee.userId) {
+      const linkedUser = await prisma.user.findUnique({
+        where: { id: employee.userId },
+        select: { lorryId: true }
+      });
+      if (linkedUser?.lorryId) effectiveLorryId = linkedUser.lorryId;
+    }
+
+    let salesCount = 0;
+    let totalSales = 0;
+    if (effectiveLorryId) {
+      const monthOrders = await prisma.order.findMany({
+        where: {
+          lorryId: effectiveLorryId,
+          status: { not: 'CANCELLED' },
+          createdAt: { gte: startOfMonth, lte: endOfMonth }
+        },
+        select: { netTotal: true }
+      });
+      salesCount = monthOrders.length;
+      totalSales = monthOrders.reduce((s: number, o: any) => s + (Number(o.netTotal) || 0), 0);
+    }
+
     const formatted = records.map((r: any) => {
       const dStr = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Colombo',
@@ -10975,7 +10999,9 @@ app.get('/api/hr/attendance/staff/:employeeId', async (req: Request, res: Respon
         absentDays: formatted.filter((r: any) => r.status === 'ABSENT').length,
         leaveDays: formatted.filter((r: any) => r.status === 'LEAVE').length,
         totalDutyHours: Math.round(formatted.reduce((s: number, r: any) => s + (r.dutyHours || 0), 0) * 10) / 10,
-        totalOtHours: Math.round(formatted.reduce((s: number, r: any) => s + (r.otHours || 0), 0) * 10) / 10
+        totalOtHours: Math.round(formatted.reduce((s: number, r: any) => s + (r.otHours || 0), 0) * 10) / 10,
+        salesCount,
+        totalSales
       }
     });
   } catch (error: any) {

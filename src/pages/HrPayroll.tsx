@@ -106,6 +106,8 @@ export const HrPayroll: React.FC = () => {
       leaveDays: number;
       totalDutyHours: number;
       totalOtHours: number;
+      salesCount: number;
+      totalSales: number;
     } | null;
   } | null>(null);
 
@@ -1328,7 +1330,7 @@ export const HrPayroll: React.FC = () => {
             </div>
 
             {timesheetModal.summary && (
-              <div className="grid grid-cols-5 gap-2 px-5 py-3 bg-slate-50/40 border-b border-slate-100 text-center">
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 px-5 py-3 bg-slate-50/40 border-b border-slate-100 text-center">
                 <div className="p-2 rounded-xl bg-white border border-slate-200/80">
                   <span className="text-[10px] font-bold text-slate-400 uppercase block">Present</span>
                   <span className="text-sm font-extrabold font-mono text-emerald-600">{timesheetModal.summary.presentDays}</span>
@@ -1348,6 +1350,12 @@ export const HrPayroll: React.FC = () => {
                 <div className="p-2 rounded-xl bg-white border border-slate-200/80">
                   <span className="text-[10px] font-bold text-slate-400 uppercase block">OT Hrs</span>
                   <span className="text-sm font-extrabold font-mono text-blue-600">{timesheetModal.summary.totalOtHours}h</span>
+                </div>
+                <div className="p-2 rounded-xl bg-white border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Sales ({timesheetModal.summary.salesCount})</span>
+                  <span className="text-xs sm:text-sm font-extrabold font-mono text-indigo-600 truncate block">
+                    {formatMoney(timesheetModal.summary.totalSales)}
+                  </span>
                 </div>
               </div>
             )}

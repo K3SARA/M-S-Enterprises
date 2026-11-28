@@ -553,6 +553,8 @@ export const HrService = {
         leaveDays: number;
         totalDutyHours: number;
         totalOtHours: number;
+        salesCount: number;
+        totalSales: number;
       };
     }>(`/hr/attendance/staff/${employeeId}`, { params: { month, year } }).then(r => r.data),
   saveAttendance: (data: { employeeId: string; date: string; status: string; checkInTime?: string; checkOutTime?: string; otHours?: number; notes?: string }) =>
