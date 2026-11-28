@@ -1,5 +1,5 @@
 import { Customer, Product, Lorry, Order } from '../types';
-import { LorryService, OrderService } from './api';
+import { CustomerService, LorryService, OrderService } from './api';
 import { Network } from '@capacitor/network';
 
 export interface QueuedOfflineBill {
@@ -16,6 +16,27 @@ export interface QueuedOfflineBill {
   syncError?: string;
 }
 
+export interface QueuedOfflineCollection {
+  localId: string;
+  receiptNumber: string;
+  customerId: string;
+  customerName: string;
+  amount: number;
+  paymentMethod: string;
+  payload: {
+    amount: number;
+    paymentMethod: 'CASH' | 'CHEQUE' | 'BANK_TRANSFER';
+    chequeNumber?: string;
+    bankName?: string;
+    chequeDate?: string;
+    notes?: string;
+    collectedBy?: string;
+    lorryId?: string;
+  };
+  createdAt: string;
+  syncError?: string;
+}
+
 export interface CachedRepData {
   customers: Customer[];
   products: Product[];
@@ -26,6 +47,7 @@ export interface CachedRepData {
 
 const STORAGE_KEYS = {
   PENDING_BILLS: 'distributor_offline_pending_bills',
+  PENDING_COLLECTIONS: 'distributor_offline_pending_collections',
   CACHE_DATA: 'distributor_offline_rep_cache',
   LAST_SYNC: 'distributor_offline_last_sync'
 };
@@ -501,7 +523,55 @@ export const OfflineSyncService = {
   },
 
   /**
-   * Synchronize all pending offline bills with backend database
+   * Get all pending offline outstanding collections waiting to be synced
+   */
+  getPendingCollections(): QueuedOfflineCollection[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.PENDING_COLLECTIONS);
+      if (!raw) return [];
+      const list = JSON.parse(raw);
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      console.warn('[OfflineSync] Failed to read pending collections', e);
+      return [];
+    }
+  },
+
+  /**
+   * Enqueue a new offline outstanding collection
+   */
+  saveOfflineCollection(collection: QueuedOfflineCollection): void {
+    try {
+      const existing = this.getPendingCollections();
+      existing.push(collection);
+      localStorage.setItem(STORAGE_KEYS.PENDING_COLLECTIONS, JSON.stringify(existing));
+    } catch (e) {
+      console.error('[OfflineSync] Failed to save offline collection to localStorage', e);
+    }
+  },
+
+  /**
+   * Remove a synced collection from queue
+   */
+  removePendingCollection(localId: string): void {
+    try {
+      const existing = this.getPendingCollections();
+      const filtered = existing.filter(c => c.localId !== localId);
+      localStorage.setItem(STORAGE_KEYS.PENDING_COLLECTIONS, JSON.stringify(filtered));
+    } catch (e) {
+      console.error('[OfflineSync] Failed to remove pending collection', e);
+    }
+  },
+
+  /**
+   * Total pending offline items (bills + outstanding collections)
+   */
+  getPendingCount(): number {
+    return this.getPendingBills().length + this.getPendingCollections().length;
+  },
+
+  /**
+   * Synchronize all pending offline bills and collections with backend database
    * Guarded with isGlobalSyncRunning mutex to prevent parallel duplicate execution
    */
   async syncAllPendingBills(
@@ -515,7 +585,9 @@ export const OfflineSyncService = {
     isGlobalSyncRunning = true;
     try {
       const pending = this.getPendingBills();
-      if (pending.length === 0) {
+      const pendingCollections = this.getPendingCollections();
+      const totalItems = pending.length + pendingCollections.length;
+      if (totalItems === 0) {
         return { success: true, syncedCount: 0, errors: [] };
       }
 
@@ -547,7 +619,7 @@ export const OfflineSyncService = {
           this.removePendingBill(bill.localId);
           inFlightSyncIds.delete(bill.localId);
           if (onProgress) {
-            onProgress(syncedCount, pending.length);
+            onProgress(syncedCount, totalItems);
           }
         } catch (err: any) {
           inFlightSyncIds.delete(bill.localId);
@@ -566,10 +638,44 @@ export const OfflineSyncService = {
         }
       }
 
-      // Save updated pending list if some had errors
+      // Sync queued offline outstanding collections
+      for (let i = 0; i < pendingCollections.length; i++) {
+        const col = pendingCollections[i];
+        if (inFlightSyncIds.has(col.localId)) {
+          continue;
+        }
+        inFlightSyncIds.add(col.localId);
+
+        try {
+          await CustomerService.recordPayment(col.customerId, col.payload);
+          syncedCount++;
+          this.removePendingCollection(col.localId);
+          inFlightSyncIds.delete(col.localId);
+          if (onProgress) {
+            onProgress(syncedCount, totalItems);
+          }
+        } catch (err: any) {
+          inFlightSyncIds.delete(col.localId);
+          console.error(`[OfflineSync] Failed syncing collection ${col.receiptNumber}:`, err);
+          const errMsg = err.response?.data?.error || err.message || 'Unknown network error';
+          if (errMsg.toLowerCase().includes('already exists') || errMsg.toLowerCase().includes('duplicate')) {
+            this.removePendingCollection(col.localId);
+            syncedCount++;
+          } else {
+            errors.push(`${col.receiptNumber}: ${errMsg}`);
+            col.syncError = errMsg;
+          }
+        }
+      }
+
+      // Save updated pending lists if some had errors
       const remaining = this.getPendingBills();
       if (remaining.length > 0) {
         localStorage.setItem(STORAGE_KEYS.PENDING_BILLS, JSON.stringify(remaining));
+      }
+      const remainingCols = this.getPendingCollections();
+      if (remainingCols.length > 0) {
+        localStorage.setItem(STORAGE_KEYS.PENDING_COLLECTIONS, JSON.stringify(remainingCols));
       }
 
       localStorage.setItem(STORAGE_KEYS.LAST_SYNC, new Date().toISOString());

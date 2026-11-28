@@ -267,7 +267,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
 
   // Offline Billing & Auto-Sync Engine
   const [isOnline, setIsOnline] = useState<boolean>(() => OfflineSyncService.isOnline());
-  const [pendingBillsCount, setPendingBillsCount] = useState<number>(() => OfflineSyncService.getPendingBills().length);
+  const [pendingBillsCount, setPendingBillsCount] = useState<number>(() => OfflineSyncService.getPendingCount());
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncStatusToast, setSyncStatusToast] = useState<string | null>(null);
 
@@ -277,25 +277,26 @@ export const RepBilling: React.FC<RepBillingProps> = ({
 
   const handleSyncPending = async () => {
     if (isSyncingPendingRef.current || isSyncing) return;
-    const pending = OfflineSyncService.getPendingBills();
-    if (pending.length === 0) return;
+    const totalPending = OfflineSyncService.getPendingCount();
+    if (totalPending === 0) return;
 
     isSyncingPendingRef.current = true;
     setIsSyncing(true);
-    setSyncStatusToast(`🔄 Syncing ${pending.length} offline bill(s)...`);
+    setSyncStatusToast(`🔄 Syncing ${totalPending} offline item(s)...`);
 
     try {
       const res = await OfflineSyncService.syncAllPendingBills();
-      const remaining = OfflineSyncService.getPendingBills().length;
+      const remaining = OfflineSyncService.getPendingCount();
       setPendingBillsCount(remaining);
 
       if (res.syncedCount > 0) {
-        setSyncStatusToast(`✓ Synced ${res.syncedCount} bill(s) with central server!`);
+        setSyncStatusToast(`✓ Synced ${res.syncedCount} item(s) with central server!`);
         setTimeout(() => setSyncStatusToast(null), 3500);
         loadTargets(selectedLorryId || undefined);
         loadFinishedBills(selectedLorryId || undefined);
+        refreshRepDataRef.current(true);
       } else if (res.errors.length > 0) {
-        setSyncStatusToast(`⚠️ Sync failed for ${res.errors.length} bill(s). Check connection.`);
+        setSyncStatusToast(`⚠️ Sync failed for ${res.errors.length} item(s). Check connection.`);
         setTimeout(() => setSyncStatusToast(null), 4000);
       } else {
         setSyncStatusToast(null);
@@ -319,9 +320,9 @@ export const RepBilling: React.FC<RepBillingProps> = ({
       }
     });
 
-    // Background safety interval: Auto-sync every 30 seconds if bills are pending
+    // Background safety interval: Auto-sync every 30 seconds if bills/collections are pending
     const timer = setInterval(() => {
-      if (OfflineSyncService.isOnline() && OfflineSyncService.getPendingBills().length > 0 && !isSyncing) {
+      if (OfflineSyncService.isOnline() && OfflineSyncService.getPendingCount() > 0 && !isSyncing) {
         handleSyncPending();
       }
     }, 30000);
@@ -2451,81 +2452,32 @@ export const RepBilling: React.FC<RepBillingProps> = ({
           </div>
         </div>
 
-        {/* Right: Only 4 Ergonomic Touch Actions */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {/* Offline Sync Button & Status Badge */}
+        {/* Right: Ultra-Clean Minimal Actions (Sync/Offline + Cart + Menu) */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Offline Sync Pill (only when offline items are waiting) */}
           {pendingBillsCount > 0 && (
             <button
               type="button"
               onClick={handleSyncPending}
               disabled={isSyncing}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-600 active:scale-95 text-white transition shadow-2xs cursor-pointer border border-amber-600 animate-pulse"
-              title={`${pendingBillsCount} offline bills ready to sync with cloud. Click to sync now.`}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-amber-500 hover:bg-amber-600 active:scale-95 text-white transition shadow-2xs cursor-pointer"
+              title={`${pendingBillsCount} offline item(s) waiting to sync`}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              <span className="hidden xs:inline sm:inline">Sync</span>
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold bg-white text-amber-700">
-                {pendingBillsCount}
-              </span>
+              <span className="font-mono">{pendingBillsCount}</span>
             </button>
           )}
 
           {!isOnline && (
             <div
-              className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-800 text-amber-400 text-[11px] font-bold border border-slate-700"
-              title="No internet connection. Working in offline mode. Bills will sync when connection returns."
+              className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-slate-900 text-amber-400 text-[11px] font-bold"
+              title="Working offline — bills & collections saved locally"
             >
-              <WifiOff className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Offline</span>
+              <WifiOff className="w-3.5 h-3.5" />
             </div>
           )}
 
-          {/* Quick Available Stock to Bill Button */}
-          <button
-            type="button"
-            onClick={() => setShowStockPage(true)}
-            className="flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-2xs active:scale-95 cursor-pointer border bg-slate-100 text-slate-700 border-slate-200/80 hover:bg-slate-200"
-            title="View Available Stock to Bill"
-          >
-            <Boxes className="w-3.5 h-3.5 text-blue-600" />
-            <span className="hidden xs:inline sm:inline">Stock</span>
-            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold bg-blue-100 text-blue-700">
-              {lorryProducts.length}
-            </span>
-          </button>
-
-          {/* Quick Item-Wise Sales Button with Date Filter */}
-          <button
-            type="button"
-            onClick={() => {
-              setBillsViewMode('ITEMS');
-              loadFinishedBills();
-              setShowFinishedBillsModal(true);
-            }}
-            className="flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-2xs active:scale-95 cursor-pointer border bg-emerald-50 text-emerald-800 border-emerald-200/90 hover:bg-emerald-100"
-            title="View Item-Wise Sales & Quantities with Date Filter"
-          >
-            <BarChart3 className="w-3.5 h-3.5 text-emerald-600" />
-            <span className="hidden xs:inline sm:inline">Item Sales</span>
-            {itemWiseSalesData.items.length > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono font-bold bg-emerald-200/80 text-emerald-900">
-                {itemWiseSalesData.items.length}
-              </span>
-            )}
-          </button>
-
-          {/* Quick Barcode Scanner Icon */}
-          <button
-            type="button"
-            onClick={() => setShowBarcodeScanner(true)}
-            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 hover:text-slate-900 transition shadow-2xs cursor-pointer border border-slate-200/60"
-            title="Scan Product Barcode"
-            aria-label="Scan Product Barcode"
-          >
-            <Camera className="w-4 h-4 text-slate-700" />
-          </button>
-
-          {/* Quick Cart Action Button - Locked until customer is selected */}
+          {/* Quick Cart Action Button */}
           <button
             type="button"
             disabled={!selectedCustomerId}
@@ -2552,25 +2504,13 @@ export const RepBilling: React.FC<RepBillingProps> = ({
             )}
           </button>
 
-          {/* Quick App Refresh Button (reloads stock, customers, route & attendance without re-login) */}
-          <button
-            type="button"
-            onClick={handleRefreshApp}
-            disabled={isRefreshingApp}
-            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 hover:text-slate-900 transition shadow-2xs cursor-pointer border border-slate-200/60 disabled:opacity-60"
-            title="Refresh app data & lorry stock"
-            aria-label="Refresh app data"
-          >
-            <RefreshCw className={`w-4 h-4 text-slate-700 ${isRefreshingApp ? 'animate-spin text-blue-600' : ''}`} />
-          </button>
-
-          {/* Shift Hub (•••) Consolidated Menu Button */}
+          {/* Shift Hub (•••) Menu Button */}
           <button
             type="button"
             onClick={() => setShowShiftHubModal(true)}
             className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 hover:text-slate-900 transition shadow-2xs cursor-pointer border border-slate-200/60 relative"
-            title="Shift Hub & Route Menu"
-            aria-label="Shift Hub Menu"
+            title="Menu & Tools"
+            aria-label="Menu"
           >
             <MoreHorizontal className="w-4 h-4 text-slate-700" />
             {(finishedBills.length > 0 || (targetProgress && targetProgress.dailyPercentage > 0)) && (
@@ -2632,15 +2572,6 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                     {checkingInOut ? <RefreshCw className="w-3 h-3 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
                     <span>Check In Crew</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenSalarySlip('REP')}
-                    className="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-bold shadow-2xs active:scale-95 transition flex items-center gap-1 cursor-pointer"
-                    title="View Route Staff Payslip"
-                  >
-                    <FileText className="w-3 h-3 text-blue-600" />
-                    <span>Payslip</span>
-                  </button>
                 </div>
               </>
             ) : !attendanceStatus.isCheckedOut ? (
@@ -2674,15 +2605,6 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                     {checkingInOut ? <RefreshCw className="w-3 h-3 animate-spin text-rose-600" /> : <LogOut className="w-3 h-3 text-rose-600" />}
                     <span>Check Out</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenSalarySlip('REP')}
-                    className="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 active:scale-95 text-slate-700 border border-slate-200 text-[11px] font-bold shadow-2xs transition flex items-center gap-1 cursor-pointer"
-                    title="View Route Staff Payslip"
-                  >
-                    <FileText className="w-3 h-3 text-blue-600" />
-                    <span>Payslip</span>
-                  </button>
                 </div>
               </>
             ) : (
@@ -2694,15 +2616,6 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                     <span className="font-mono text-slate-500 ml-1 font-semibold">({attendanceStatus.dutyHours.toFixed(1)}h{attendanceStatus.otHours > 0 ? ` • ${attendanceStatus.otHours.toFixed(1)}h OT` : ''})</span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleOpenSalarySlip('REP')}
-                  className="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 active:scale-95 text-slate-700 border border-slate-200 text-[11px] font-bold shadow-2xs transition flex items-center gap-1 cursor-pointer shrink-0"
-                  title="View Route Staff Payslip"
-                >
-                  <FileText className="w-3 h-3 text-blue-600" />
-                  <span>Payslip</span>
-                </button>
               </>
             )}
           </div>
@@ -5744,35 +5657,82 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                 </div>
               )}
 
-              {/* Navigation & Operational Hub Action List */}
-              <div className="space-y-2">
-                {/* 0. Available Stock on Lorry to Bill */}
+              {/* Quick Actions 2x2 Grid (Ultra-clean mobile tools moved from top navbar) */}
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setShowStockPage(true);
                     setShowShiftHubModal(false);
+                    setShowStockPage(true);
                   }}
-                  className="w-full p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition flex items-center justify-between text-left group shadow-2xs cursor-pointer"
+                  className="p-3 rounded-2xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition flex items-center gap-2.5 text-left shadow-2xs cursor-pointer"
                 >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
-                      <Boxes className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-slate-800">Available Stock to Bill</span>
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-700">
-                          {lorryProducts.length} Items Loaded
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        View all floating items, quantities, and prices loaded on {selectedLorry?.vehicleNumber || 'this lorry'}
-                      </p>
-                    </div>
+                  <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+                    <Boxes className="w-4 h-4" />
                   </div>
-                  <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition" />
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-slate-800 block truncate">Lorry Stock</span>
+                    <span className="text-[10px] text-slate-500 font-mono">{lorryProducts.length} SKUs</span>
+                  </div>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowShiftHubModal(false);
+                    setBillsViewMode('ITEMS');
+                    loadFinishedBills();
+                    setShowFinishedBillsModal(true);
+                  }}
+                  className="p-3 rounded-2xl bg-white border border-slate-200 hover:border-emerald-400 hover:bg-emerald-50/30 transition flex items-center gap-2.5 text-left shadow-2xs cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                    <BarChart3 className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-slate-800 block truncate">Item Sales</span>
+                    <span className="text-[10px] text-slate-500 font-mono">{itemWiseSalesData.items.length} Sold</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowShiftHubModal(false);
+                    setShowBarcodeScanner(true);
+                  }}
+                  className="p-3 rounded-2xl bg-white border border-slate-200 hover:border-slate-400 hover:bg-slate-50 transition flex items-center gap-2.5 text-left shadow-2xs cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                    <Camera className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-slate-800 block truncate">Scan Barcode</span>
+                    <span className="text-[10px] text-slate-500">Camera</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isRefreshingApp}
+                  onClick={() => {
+                    setShowShiftHubModal(false);
+                    handleRefreshApp();
+                  }}
+                  className="p-3 rounded-2xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition flex items-center gap-2.5 text-left shadow-2xs cursor-pointer disabled:opacity-60"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                    <RefreshCw className={`w-4 h-4 ${isRefreshingApp ? 'animate-spin text-blue-600' : ''}`} />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-xs font-bold text-slate-800 block truncate">Refresh App</span>
+                    <span className="text-[10px] text-slate-500">Sync Stock</span>
+                  </div>
+                </button>
+              </div>
+
+              {/* Navigation & Operational Hub Action List */}
+              <div className="space-y-2">
 
                 {/* 0b. Exchange Stock with Another Lorry */}
                 <button
@@ -5892,37 +5852,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                   <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-purple-600 transition" />
                 </button>
 
-                {/* 2b. Rep Attendance & Monthly Salary Slip */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenSalarySlip();
-                    setShowShiftHubModal(false);
-                  }}
-                  className="w-full p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-emerald-400 hover:bg-emerald-50/30 transition flex items-center justify-between text-left group shadow-2xs cursor-pointer"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
-                      <FileText className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-slate-800">My Attendance & Salary Slip</span>
-                        {attendanceStatus && (
-                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
-                            attendanceStatus.isCheckedOut ? 'bg-slate-100 text-slate-700' : attendanceStatus.isCheckedIn ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
-                          }`}>
-                            {attendanceStatus.isCheckedOut ? 'Concluded' : attendanceStatus.isCheckedIn ? 'Shift Active' : 'Not Checked In'}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        Live worked days, route sales commission, overtime &amp; net salary preview
-                      </p>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-600 transition" />
-                </button>
+                {/* 2. Rep Sales Targets & Progress */}
 
                 {/* 3. Invoices & Daily Sales Ledger */}
                 <button
@@ -6058,29 +5988,6 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                   <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition" />
                 </button>
 
-                {/* 7. Refresh App Data (No Re-login Needed) */}
-                <button
-                  type="button"
-                  disabled={isRefreshingApp}
-                  onClick={() => {
-                    setShowShiftHubModal(false);
-                    handleRefreshApp();
-                  }}
-                  className="w-full p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition flex items-center justify-between text-left group shadow-2xs cursor-pointer disabled:opacity-60"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
-                      <RefreshCw className={`w-5 h-5 ${isRefreshingApp ? 'animate-spin text-blue-600' : ''}`} />
-                    </div>
-                    <div>
-                      <span className="text-xs font-bold text-slate-800">Refresh App &amp; Stock</span>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        Reload latest lorry stock, customers, route &amp; targets without signing out
-                      </p>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition" />
-                </button>
               </div>
 
               {/* Restore Route Guidance Cards (visible if tiles were dismissed via X) */}
@@ -6142,7 +6049,25 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         user={user}
         onPaymentSuccess={(payment) => {
           setActiveReceiptPayment(payment);
-          loadData();
+          setPendingBillsCount(OfflineSyncService.getPendingCount());
+          // Deduct collected amount from local customer balance immediately (works offline too)
+          setCustomers(prev => {
+            const updated = prev.map(c =>
+              c.id === payment.customerId
+                ? { ...c, outstandingBalance: Math.max(0, (c.outstandingBalance || 0) - payment.amount) }
+                : c
+            );
+            OfflineSyncService.cacheRepData({
+              customers: updated,
+              products,
+              lorries,
+              lorryStockMap
+            });
+            return updated;
+          });
+          if (navigator.onLine) {
+            loadData();
+          }
         }}
       />
 

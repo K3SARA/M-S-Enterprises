@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Customer, CustomerPayment, Lorry, Order, User } from '../types';
 import { CustomerService } from '../services/api';
+import { OfflineSyncService } from '../services/offlineSync';
 import { useCurrency } from '../context/CurrencyContext';
 
 interface RepDirectCollectionModalProps {
@@ -116,8 +117,7 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
       setError(null);
 
       const collector = user?.fullName || lorry?.driverName || 'Route Sales Rep';
-
-      const res = await CustomerService.recordPayment(customer.id, {
+      const payload = {
         amount: numAmount,
         paymentMethod,
         chequeNumber: chequeNumber.trim() || undefined,
@@ -126,9 +126,61 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
         notes: notes.trim() || undefined,
         collectedBy: collector,
         lorryId: lorry?.id || undefined
-      });
+      };
 
-      onPaymentSuccess(res.payment);
+      const queueOfflinePayment = (): CustomerPayment => {
+        const nowIso = new Date().toISOString();
+        const localId = `offline_pay_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+        const receiptNumber = `OFF-PAY-${Date.now().toString().slice(-6)}`;
+        OfflineSyncService.saveOfflineCollection({
+          localId,
+          receiptNumber,
+          customerId: customer.id,
+          customerName: customer.name,
+          amount: numAmount,
+          paymentMethod,
+          payload,
+          createdAt: nowIso
+        });
+        return {
+          id: localId,
+          receiptNumber,
+          customerId: customer.id,
+          customer,
+          amount: numAmount,
+          paymentMethod,
+          chequeNumber: payload.chequeNumber || null,
+          bankName: payload.bankName || null,
+          chequeDate: payload.chequeDate || null,
+          notes: payload.notes ? `${payload.notes} (Offline)` : 'Collected offline (pending sync)',
+          collectedBy: collector,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+      };
+
+      let recordedPayment: CustomerPayment;
+      if (navigator.onLine) {
+        try {
+          const res = await CustomerService.recordPayment(customer.id, payload);
+          recordedPayment = res.payment;
+        } catch (apiErr: any) {
+          const isNetErr =
+            !apiErr.response ||
+            apiErr.code === 'ERR_NETWORK' ||
+            apiErr.message?.toLowerCase().includes('network') ||
+            apiErr.message?.toLowerCase().includes('failed to fetch');
+          if (isNetErr) {
+            recordedPayment = queueOfflinePayment();
+          } else {
+            throw apiErr;
+          }
+        }
+      } else {
+        recordedPayment = queueOfflinePayment();
+      }
+
+      onPaymentSuccess(recordedPayment);
       onClose();
     } catch (err: any) {
       setError(err.response?.data?.error || err.message || 'Failed to record collection payment.');
