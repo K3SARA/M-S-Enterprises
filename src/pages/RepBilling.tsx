@@ -262,6 +262,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
   const [stockSortFilter, setStockSortFilter] = useState<'STOCK_DESC' | 'STOCK_ASC' | 'NAME' | 'PRICE'>('STOCK_DESC');
   const [stockPageToast, setStockPageToast] = useState<string | null>(null);
   const [isRefreshingStock, setIsRefreshingStock] = useState<boolean>(false);
+  const [isRefreshingApp, setIsRefreshingApp] = useState<boolean>(false);
 
   // Offline Billing & Auto-Sync Engine
   const [isOnline, setIsOnline] = useState<boolean>(() => OfflineSyncService.isOnline());
@@ -974,6 +975,69 @@ export const RepBilling: React.FC<RepBillingProps> = ({
       }
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleRefreshApp = async () => {
+    if (isRefreshingApp) return;
+    setIsRefreshingApp(true);
+    try {
+      const [custList, prodList, lorryList] = await Promise.all([
+        CustomerService.getAll(),
+        ProductService.getAll(),
+        LorryService.getAll()
+      ]);
+
+      const activeProducts = prodList.filter(p => !p.isRawMaterial);
+      setCustomers(custList);
+      setProducts(activeProducts);
+      setLorries(lorryList);
+
+      const activeLorryId =
+        selectedLorryId && lorryList.some(l => l.id === selectedLorryId)
+          ? selectedLorryId
+          : lorryList[0]?.id || '';
+      if (activeLorryId && activeLorryId !== selectedLorryId) {
+        setSelectedLorryId(activeLorryId);
+      }
+
+      const activeLorryObj = lorryList.find(l => l.id === activeLorryId);
+      const freshStockMap = new Map<string, { stock: number; freeStock: number }>();
+      if (activeLorryObj && Array.isArray(activeLorryObj.lorryStocks)) {
+        activeLorryObj.lorryStocks.forEach(s => {
+          freshStockMap.set(String(s.productId), {
+            stock: Number(s.quantity) || 0,
+            freeStock: Number(s.freeQuantity) || 0
+          });
+        });
+      }
+
+      OfflineSyncService.cacheRepData({
+        customers: custList,
+        products: activeProducts,
+        lorries: lorryList,
+        lorryStockMap: freshStockMap
+      });
+
+      await Promise.all([
+        loadTargets(activeLorryId || undefined),
+        loadFinishedBills(activeLorryId || undefined),
+        loadAttendanceStatus(activeLorryId || undefined),
+        activeLorryObj ? loadOptimizedRoute(activeLorryObj) : Promise.resolve()
+      ]);
+
+      if (OfflineSyncService.isOnline() && OfflineSyncService.getPendingBills().length > 0) {
+        await handleSyncPending();
+      }
+
+      setSyncStatusToast('✓ App data, lorry stock & route refreshed');
+      setTimeout(() => setSyncStatusToast(null), 3000);
+    } catch (err) {
+      console.error('App refresh failed:', err);
+      setSyncStatusToast('📶 Offline — Showing saved local data');
+      setTimeout(() => setSyncStatusToast(null), 3500);
+    } finally {
+      setIsRefreshingApp(false);
     }
   };
 
@@ -2468,6 +2532,18 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                 {totalItemsCount}
               </span>
             )}
+          </button>
+
+          {/* Quick App Refresh Button (reloads stock, customers, route & attendance without re-login) */}
+          <button
+            type="button"
+            onClick={handleRefreshApp}
+            disabled={isRefreshingApp}
+            className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 hover:text-slate-900 transition shadow-2xs cursor-pointer border border-slate-200/60 disabled:opacity-60"
+            title="Refresh app data & lorry stock"
+            aria-label="Refresh app data"
+          >
+            <RefreshCw className={`w-4 h-4 text-slate-700 ${isRefreshingApp ? 'animate-spin text-blue-600' : ''}`} />
           </button>
 
           {/* Shift Hub (•••) Consolidated Menu Button */}
@@ -5958,6 +6034,30 @@ export const RepBilling: React.FC<RepBillingProps> = ({
                       </div>
                       <p className="text-[11px] text-slate-500 mt-0.5">
                         Increase or decrease font size for mobile field readability
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 transition" />
+                </button>
+
+                {/* 7. Refresh App Data (No Re-login Needed) */}
+                <button
+                  type="button"
+                  disabled={isRefreshingApp}
+                  onClick={() => {
+                    setShowShiftHubModal(false);
+                    handleRefreshApp();
+                  }}
+                  className="w-full p-3.5 rounded-2xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/30 transition flex items-center justify-between text-left group shadow-2xs cursor-pointer disabled:opacity-60"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 group-hover:scale-105 transition">
+                      <RefreshCw className={`w-5 h-5 ${isRefreshingApp ? 'animate-spin text-blue-600' : ''}`} />
+                    </div>
+                    <div>
+                      <span className="text-xs font-bold text-slate-800">Refresh App &amp; Stock</span>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Reload latest lorry stock, customers, route &amp; targets without signing out
                       </p>
                     </div>
                   </div>
