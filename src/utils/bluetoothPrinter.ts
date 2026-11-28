@@ -307,6 +307,13 @@ export function build80mmEscPosReceipt(order: Order, settings?: SystemSettings |
   addLine(dividerLine('='));
 
   addLine(padTwoColumns('Payment Method:', `${order.paymentMethod || 'CASH'}`));
+  if (order.paymentMethod === 'CHEQUE' || order.chequeNumber) {
+    if (order.chequeNumber) addLine(padTwoColumns('Cheque Number:', order.chequeNumber));
+    if (order.bankName) addLine(padTwoColumns('Bank Name:', order.bankName));
+    if (order.chequeDate) {
+      addLine(padTwoColumns('Cheque Date:', new Date(order.chequeDate).toLocaleDateString()));
+    }
+  }
   const cashRec = order.cashReceived || 0;
   addLine(padTwoColumns('Amount Paid:', `Rs.${cashRec.toFixed(2)}`));
 

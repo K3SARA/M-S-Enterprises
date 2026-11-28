@@ -465,6 +465,28 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <span>Payment Method:</span>
                   <span className="font-bold">{activeOrder.paymentMethod || 'CASH'}</span>
                 </div>
+                {(activeOrder.paymentMethod === 'CHEQUE' || activeOrder.chequeNumber) && (
+                  <>
+                    {activeOrder.chequeNumber && (
+                      <div className="flex justify-between">
+                        <span>Cheque No:</span>
+                        <span className="font-bold">{activeOrder.chequeNumber}</span>
+                      </div>
+                    )}
+                    {activeOrder.bankName && (
+                      <div className="flex justify-between">
+                        <span>Bank:</span>
+                        <span className="font-bold">{activeOrder.bankName}</span>
+                      </div>
+                    )}
+                    {activeOrder.chequeDate && (
+                      <div className="flex justify-between">
+                        <span>Cheque Date:</span>
+                        <span className="font-bold">{new Date(activeOrder.chequeDate).toLocaleDateString()}</span>
+                      </div>
+                    )}
+                  </>
+                )}
                 <div className="flex justify-between">
                   <span>Amount Paid:</span>
                   <span className="font-bold">{formatMoney(activeOrder.cashReceived || 0)}</span>
@@ -624,6 +646,25 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <p className="text-xs text-slate-600">
                     Status: <span className="font-semibold text-slate-900">{activeOrder.paymentStatus}</span>
                   </p>
+                  {(activeOrder.paymentMethod === 'CHEQUE' || activeOrder.chequeNumber) && (
+                    <div className="mt-1.5 pt-1.5 border-t border-slate-200/80 text-xs text-slate-600 space-y-0.5">
+                      {activeOrder.chequeNumber && (
+                        <p>
+                          Cheque No: <span className="font-mono font-semibold text-slate-900">{activeOrder.chequeNumber}</span>
+                        </p>
+                      )}
+                      {activeOrder.bankName && (
+                        <p>
+                          Bank: <span className="font-semibold text-slate-900">{activeOrder.bankName}</span>
+                        </p>
+                      )}
+                      {activeOrder.chequeDate && (
+                        <p>
+                          Cheque Date: <span className="font-mono font-semibold text-slate-900">{new Date(activeOrder.chequeDate).toLocaleDateString()}</span>
+                        </p>
+                      )}
+                    </div>
+                  )}
                   {activeOrder.notes && (
                     <div className="mt-1.5 text-xs text-slate-600 bg-white p-2 rounded-lg text-left border border-slate-200">
                       <strong>Notes:</strong> {activeOrder.notes}
