@@ -1320,15 +1320,38 @@ async function getOrLinkDriverEmployee(lorryId?: string): Promise<any> {
   return driverEmployee;
 }
 
+/**
+ * Returns current date & time in Sri Lanka (Asia/Colombo, UTC+05:30)
+ * regardless of the host server's OS timezone (e.g. UTC on cloud servers).
+ */
+function getSriLankaNow() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(now);
+  const get = (t: string) => parts.find(p => p.type === t)?.value || '00';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  const mm = get('minute');
+  const dateStr = `${get('year')}-${get('month')}-${get('day')}`;
+  const timeStr = `${hh}:${mm}`;
+  const startOfDay = new Date(`${dateStr}T00:00:00.000+05:30`);
+  const endOfDay = new Date(`${dateStr}T23:59:59.999+05:30`);
+  return { now, dateStr, timeStr, startOfDay, endOfDay };
+}
+
 // 1. GET Rep Attendance Status for Today
 app.get('/api/rep/attendance/today', async (req: Request, res: Response) => {
   try {
     const { userId, lorryId } = req.query;
     const employee = await getOrLinkRepEmployee(userId as string, lorryId as string);
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    const { startOfDay, endOfDay } = getSriLankaNow();
 
     const attendance = await prisma.attendance.findFirst({
       where: {
@@ -1385,13 +1408,7 @@ app.post('/api/rep/attendance/check-in', async (req: Request, res: Response) => 
     const { userId, lorryId, latitude, longitude, notes } = req.body;
     const employee = await getOrLinkRepEmployee(userId, lorryId);
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-    const hours = String(now.getHours()).padStart(2, '0');
-    const mins = String(now.getMinutes()).padStart(2, '0');
-    const checkInTime = `${hours}:${mins}`;
+    const { startOfDay, endOfDay, timeStr: checkInTime } = getSriLankaNow();
 
     // Check if attendance already exists for today
     let attendance = await prisma.attendance.findFirst({
@@ -1497,13 +1514,7 @@ app.post('/api/rep/attendance/check-out', async (req: Request, res: Response) =>
     const { userId, lorryId, latitude, longitude, notes } = req.body;
     const employee = await getOrLinkRepEmployee(userId, lorryId);
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-    const hours = String(now.getHours()).padStart(2, '0');
-    const mins = String(now.getMinutes()).padStart(2, '0');
-    const checkOutTime = `${hours}:${mins}`;
+    const { startOfDay, endOfDay, timeStr: checkOutTime } = getSriLankaNow();
 
     let attendance = await prisma.attendance.findFirst({
       where: {
@@ -5632,10 +5643,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
 
       // 8. Auto-verify HR Attendance for Rep & Driver on route billing
       try {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const nowD = new Date();
-        const chkTime = `${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}`;
+        const { startOfDay: startOfToday, timeStr: chkTime } = getSriLankaNow();
 
         // Auto check-in Rep
         const repEmp = await getOrLinkRepEmployee(req.body.userId, lorryId);
@@ -7806,10 +7814,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
 
       // 8. Auto-verify HR Attendance for Rep & Driver on route billing
       try {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const nowD = new Date();
-        const chkTime = `${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}`;
+        const { startOfDay: startOfToday, timeStr: chkTime } = getSriLankaNow();
 
         // Auto check-in Rep
         const repEmp = await getOrLinkRepEmployee(req.body.userId, lorryId);
