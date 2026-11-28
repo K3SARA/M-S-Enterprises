@@ -485,33 +485,52 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/80 text-slate-500 text-xs font-bold uppercase tracking-wider border-b border-slate-100">
-                  <th className="px-7 py-3.5">Bill #</th>
-                  <th className="px-6 py-3.5">Paper Slip #</th>
-                  <th className="px-6 py-3.5">Lorry / Driver</th>
-                  <th className="px-6 py-3.5">Retail Client</th>
-                  <th className="px-6 py-3.5">Net Total</th>
-                  <th className="px-6 py-3.5">Payment</th>
-                  <th className="px-7 py-3.5 text-right">Invoice Action</th>
+                  <th className="px-6 py-3.5 whitespace-nowrap">Bill #</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap">Paper Slip #</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap">Billed Date &amp; Time</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap">Lorry / Driver</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap">Retail Client</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap text-right">Net Total</th>
+                  <th className="px-5 py-3.5 whitespace-nowrap">Payment</th>
+                  <th className="px-6 py-3.5 whitespace-nowrap text-right">Invoice Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {stats.recentOrders.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-7 py-16 text-center text-slate-400">
+                    <td colSpan={8} className="px-7 py-16 text-center text-slate-400">
                       <p className="text-base font-semibold text-slate-700">No driver bills found for {getPresetLabel().toLowerCase()}.</p>
                       <p className="text-xs text-slate-400 mt-1">Try selecting another date range or enter new bills.</p>
                     </td>
                   </tr>
                 ) : (
-                  stats.recentOrders.map((order) => (
+                  stats.recentOrders.map((order) => {
+                    const billedAt = new Date(order.createdAt);
+                    const dateLabel = billedAt.toLocaleDateString('en-GB', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                      timeZone: 'Asia/Colombo'
+                    });
+                    const timeLabel = billedAt.toLocaleTimeString('en-US', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: true,
+                      timeZone: 'Asia/Colombo'
+                    });
+                    return (
                     <tr key={order.id} className="hover:bg-slate-50/60 transition-colors">
-                      <td className="px-7 py-4 font-mono font-bold text-slate-900">
+                      <td className="px-6 py-4 font-mono font-bold text-slate-900 text-xs whitespace-nowrap">
                         {order.orderNumber}
                       </td>
-                      <td className="px-6 py-4 font-mono font-semibold text-blue-600">
+                      <td className="px-5 py-4 font-mono font-semibold text-blue-600 text-xs whitespace-nowrap">
                         {order.paperBillNumber || '—'}
                       </td>
-                      <td className="px-6 py-4 text-xs">
+                      <td className="px-5 py-4 whitespace-nowrap">
+                        <span className="text-xs font-semibold text-slate-800 block">{dateLabel}</span>
+                        <span className="text-[11px] font-mono text-slate-400 block">{timeLabel}</span>
+                      </td>
+                      <td className="px-5 py-4 text-xs whitespace-nowrap">
                         {order.lorry ? (
                           <div>
                             <span className="font-bold text-slate-800 block">{order.lorry.vehicleNumber}</span>
@@ -521,32 +540,33 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           <span className="text-slate-400">Warehouse Counter</span>
                         )}
                       </td>
-                      <td className="px-6 py-4">
-                        <p className="font-semibold text-slate-900">{order.customer.name}</p>
-                        <p className="text-xs text-slate-400">{order.customer.city}</p>
+                      <td className="px-5 py-4">
+                        <p className="font-semibold text-slate-900 text-xs whitespace-nowrap">{order.customer.name}</p>
+                        <p className="text-[11px] text-slate-400 whitespace-nowrap">{order.customer.city}</p>
                       </td>
-                      <td className="px-6 py-4 font-bold text-slate-900 font-mono">
+                      <td className="px-5 py-4 font-bold text-slate-900 font-mono text-xs text-right whitespace-nowrap">
                         {formatMoney(order.netTotal)}
                       </td>
-                      <td className="px-6 py-4">
-                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-semibold ${order.paymentStatus === 'PAID'
+                      <td className="px-5 py-4 whitespace-nowrap">
+                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap ${order.paymentStatus === 'PAID'
                             ? 'bg-emerald-50 text-emerald-700'
                             : 'bg-amber-50 text-amber-700'
                           }`}>
                           {order.paymentMethod} • {order.paymentStatus}
                         </span>
                       </td>
-                      <td className="px-7 py-4 text-right">
+                      <td className="px-6 py-4 text-right whitespace-nowrap">
                         <button
                           onClick={() => onViewInvoice(order)}
-                          className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition inline-flex items-center gap-1"
+                          className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                           title="View & Print Bill Receipt"
                         >
                           <Printer className="w-3.5 h-3.5" /> View Bill
                         </button>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
