@@ -4043,10 +4043,10 @@ export const RepBilling: React.FC<RepBillingProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setCurrentStep(3)}
-                className="px-2.5 py-1 bg-slate-100 text-slate-700 font-bold text-[11px] rounded-lg"
+                onClick={() => setCurrentStep(1)}
+                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] rounded-lg transition cursor-pointer"
               >
-                + Add Product
+                Change Customer
               </button>
             </div>
 
