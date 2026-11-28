@@ -24,6 +24,98 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// ============================================================================
+// REAL-TIME LIVE SYNC (SSE + VERSION CHECK FOR MOBILE .APK & WEB CLIENTS)
+// ============================================================================
+let liveDataVersion = 1;
+let lastMutationTimestamp = new Date().toISOString();
+const sseClients = new Set<Response>();
+
+function resolveMutationScope(reqPath: string): string {
+  if (reqPath.includes('/lorries')) return 'lorries';
+  if (reqPath.includes('/products')) return 'products';
+  if (reqPath.includes('/customers')) return 'customers';
+  if (reqPath.includes('/orders')) return 'orders';
+  if (reqPath.includes('/routes')) return 'routes';
+  if (reqPath.includes('/settings')) return 'settings';
+  if (reqPath.includes('/hr')) return 'hr';
+  if (reqPath.includes('/pre-orders')) return 'pre-orders';
+  if (reqPath.includes('/cheques')) return 'cheques';
+  return 'general';
+}
+
+function broadcastDataChange(scope: string, method: string, pathUrl: string) {
+  liveDataVersion += 1;
+  lastMutationTimestamp = new Date().toISOString();
+  const payload = JSON.stringify({
+    version: liveDataVersion,
+    scope,
+    method,
+    path: pathUrl,
+    timestamp: lastMutationTimestamp
+  });
+  for (const client of sseClients) {
+    try {
+      client.write(`event: data-updated\ndata: ${payload}\n\n`);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+setInterval(() => {
+  for (const client of sseClients) {
+    try {
+      client.write(': ping\n\n');
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}, 25000);
+
+app.get('/api/events/version', (_req, res) => {
+  res.json({ version: liveDataVersion, timestamp: lastMutationTimestamp });
+});
+
+app.get('/api/events/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  sseClients.add(res);
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({ version: liveDataVersion, timestamp: lastMutationTimestamp })}\n\n`
+  );
+
+  req.on('close', () => {
+    sseClients.delete(res);
+  });
+});
+
+// Broadcast data-updated events automatically after any successful mutating API call
+app.use('/api', (req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const p = req.path || '';
+    const isIgnored =
+      p.startsWith('/auth/') ||
+      p.startsWith('/events') ||
+      p.includes('/gps') ||
+      p.includes('/location');
+    if (!isIgnored) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          broadcastDataChange(resolveMutationScope(p), req.method, p);
+        }
+      });
+    }
+  }
+  next();
+});
+
 // System Settings Helper & Defaults
 const SETTINGS_FILE = path.join(__dirname, '../settings.json');
 

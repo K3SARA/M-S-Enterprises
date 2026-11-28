@@ -87,6 +87,7 @@ import { LorryStockExchangeModal } from '../components/LorryStockExchangeModal';
 import { FontSizeModal } from '../components/FontSizeControl';
 import { useFontSize } from '../context/FontSizeContext';
 import { OfflineSyncService, QueuedOfflineBill } from '../services/offlineSync';
+import { LiveSyncService } from '../services/liveSync';
 import { executeSystemPrint } from '../utils/bluetoothPrinter';
 import { resolveTierUnitPrice } from '../utils/pricing';
 import { EmptyBottleBar, EmptyBottleState } from '../components/EmptyBottleBar';
@@ -978,9 +979,9 @@ export const RepBilling: React.FC<RepBillingProps> = ({
     }
   };
 
-  const handleRefreshApp = async () => {
-    if (isRefreshingApp) return;
-    setIsRefreshingApp(true);
+  const refreshRepData = async (silent: boolean = false) => {
+    if (!silent && isRefreshingApp) return;
+    if (!silent) setIsRefreshingApp(true);
     try {
       const [custList, prodList, lorryList] = await Promise.all([
         CustomerService.getAll(),
@@ -1026,20 +1027,37 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         activeLorryObj ? loadOptimizedRoute(activeLorryObj) : Promise.resolve()
       ]);
 
-      if (OfflineSyncService.isOnline() && OfflineSyncService.getPendingBills().length > 0) {
+      if (!silent && OfflineSyncService.isOnline() && OfflineSyncService.getPendingBills().length > 0) {
         await handleSyncPending();
       }
 
-      setSyncStatusToast('✓ App data, lorry stock & route refreshed');
-      setTimeout(() => setSyncStatusToast(null), 3000);
+      setSyncStatusToast(
+        silent ? '↻ Updated from Admin' : '✓ App data, lorry stock & route refreshed'
+      );
+      setTimeout(() => setSyncStatusToast(null), silent ? 2500 : 3000);
     } catch (err) {
-      console.error('App refresh failed:', err);
-      setSyncStatusToast('📶 Offline — Showing saved local data');
-      setTimeout(() => setSyncStatusToast(null), 3500);
+      if (!silent) {
+        console.error('App refresh failed:', err);
+        setSyncStatusToast('📶 Offline — Showing saved local data');
+        setTimeout(() => setSyncStatusToast(null), 3500);
+      }
     } finally {
-      setIsRefreshingApp(false);
+      if (!silent) setIsRefreshingApp(false);
     }
   };
+
+  const handleRefreshApp = () => refreshRepData(false);
+
+  const refreshRepDataRef = useRef(refreshRepData);
+  refreshRepDataRef.current = refreshRepData;
+
+  // Real-time auto-refresh when Admin updates products, lorry stock, customers, routes, or settings
+  useEffect(() => {
+    const unsubscribe = LiveSyncService.subscribe(() => {
+      refreshRepDataRef.current(true);
+    });
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     if (selectedLorryId && lorries.length > 0) {
