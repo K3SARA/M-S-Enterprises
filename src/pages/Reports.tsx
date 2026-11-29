@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Download,
   Printer,
@@ -12,7 +12,8 @@ import {
   TrendingUp,
   Receipt,
   Search,
-  AlertTriangle
+  AlertTriangle,
+  BarChart3
 } from 'lucide-react';
 import { ReportService } from '../services/api';
 import { StockMovement, Customer, LorryPerformanceReport, RepPerformanceReport, VehicleReturnsReport } from '../types';
@@ -22,7 +23,7 @@ import { ProfitAndLoss } from './ProfitAndLoss';
 
 export const Reports: React.FC = () => {
   const { formatMoney } = useCurrency();
-  const [activeTab, setActiveTab] = useState<'PNL' | 'LORRIES' | 'RETURNS' | 'ROUTES' | 'SALES' | 'STOCK' | 'BALANCES' | 'REPS'>('LORRIES');
+  const [activeTab, setActiveTab] = useState<'PNL' | 'LORRIES' | 'ITEM_SALES' | 'RETURNS' | 'ROUTES' | 'SALES' | 'STOCK' | 'BALANCES' | 'REPS'>('LORRIES');
   const [, setLoading] = useState(false);
 
   // Date filter state
@@ -38,11 +39,13 @@ export const Reports: React.FC = () => {
   const [balancesData, setBalancesData] = useState<any>(null);
   const [repReport, setRepReport] = useState<RepPerformanceReport | null>(null);
 
-  // Returns Report Data & Filters
+  // Returns & Item Sales Filters
   const [returnsReport, setReturnsReport] = useState<VehicleReturnsReport | null>(null);
   const [selectedVehicleFilter, setSelectedVehicleFilter] = useState<string>('ALL');
   const [returnTypeFilter, setReturnTypeFilter] = useState<'ALL' | 'DAMAGE' | 'RESALE'>('ALL');
   const [returnSearch, setReturnSearch] = useState<string>('');
+  const [itemSalesSearch, setItemSalesSearch] = useState<string>('');
+  const [itemSalesLorryFilter, setItemSalesLorryFilter] = useState<string>('ALL');
 
   useEffect(() => {
     loadActiveReport();
@@ -66,7 +69,7 @@ export const Reports: React.FC = () => {
       } else if (activeTab === 'ROUTES') {
         const data = await ReportService.getRouteSales(dateRange.from, dateRange.to);
         setRouteSummaries(data);
-      } else if (activeTab === 'SALES') {
+      } else if (activeTab === 'SALES' || activeTab === 'ITEM_SALES') {
         const data = await ReportService.getSalesSummary(dateRange.from, dateRange.to);
         setSalesData(data);
       } else if (activeTab === 'STOCK') {
@@ -85,6 +88,95 @@ export const Reports: React.FC = () => {
       setLoading(false);
     }
   };
+
+  // Aggregated Item-Wise Sales from salesData.orders
+  const itemWiseSalesReport = useMemo(() => {
+    const orders: any[] = Array.isArray(salesData?.orders) ? salesData.orders : [];
+    const validOrders = orders.filter(o => o.status !== 'CANCELLED');
+
+    // Collect distinct lorries/channels for filter dropdown
+    const channelMap = new Map<string, string>();
+    validOrders.forEach(o => {
+      if (o.lorry?.id) {
+        channelMap.set(o.lorry.id, `${o.lorry.vehicleNumber} (${o.lorry.driverName || 'Driver'})`);
+      } else {
+        channelMap.set('WAREHOUSE', 'Warehouse Counter');
+      }
+    });
+
+    const filteredOrders = validOrders.filter(o => {
+      if (itemSalesLorryFilter === 'ALL') return true;
+      if (itemSalesLorryFilter === 'WAREHOUSE') return !o.lorryId && !o.lorry?.id;
+      return (o.lorryId || o.lorry?.id) === itemSalesLorryFilter;
+    });
+
+    const map = new Map<
+      string,
+      {
+        productId: string;
+        sku: string;
+        name: string;
+        category: string;
+        unit: string;
+        billedQty: number;
+        freeQty: number;
+        totalQty: number;
+        revenue: number;
+        billCount: number;
+      }
+    >();
+
+    filteredOrders.forEach(order => {
+      const seenInOrder = new Set<string>();
+      (order.items || []).forEach((item: any) => {
+        const prod = item.product || {};
+        const pid = item.productId || prod.id || item.sku || item.name;
+        const billed = Number(item.quantity) || 0;
+        const free = Number(item.freeQuantity) || 0;
+        const lineTotal = item.lineTotal !== undefined ? Number(item.lineTotal) : billed * (Number(item.unitPrice) || 0);
+
+        const existing = map.get(pid);
+        if (existing) {
+          existing.billedQty += billed;
+          existing.freeQty += free;
+          existing.totalQty += billed + free;
+          existing.revenue += lineTotal;
+          if (!seenInOrder.has(pid)) {
+            existing.billCount += 1;
+            seenInOrder.add(pid);
+          }
+        } else {
+          seenInOrder.add(pid);
+          map.set(pid, {
+            productId: pid,
+            sku: prod.sku || '—',
+            name: prod.name || 'Product',
+            category: prod.category || 'General',
+            unit: prod.unit || 'Units',
+            billedQty: billed,
+            freeQty: free,
+            totalQty: billed + free,
+            revenue: lineTotal,
+            billCount: 1
+          });
+        }
+      });
+    });
+
+    const q = itemSalesSearch.trim().toLowerCase();
+    const items = Array.from(map.values())
+      .filter(i => !q || i.name.toLowerCase().includes(q) || i.sku.toLowerCase().includes(q) || i.category.toLowerCase().includes(q))
+      .sort((a, b) => b.revenue - a.revenue || b.totalQty - a.totalQty);
+
+    return {
+      channels: Array.from(channelMap.entries()).map(([id, label]) => ({ id, label })),
+      items,
+      totalSkus: items.length,
+      totalBilledUnits: items.reduce((s, i) => s + i.billedQty, 0),
+      totalFreeUnits: items.reduce((s, i) => s + i.freeQty, 0),
+      totalRevenue: items.reduce((s, i) => s + i.revenue, 0)
+    };
+  }, [salesData, itemSalesLorryFilter, itemSalesSearch]);
 
   const handleDateRangeChange = (range: { from: string; to: string; preset: DatePreset }) => {
     setDatePreset(range.preset);
@@ -128,6 +220,11 @@ export const Reports: React.FC = () => {
       csvContent += 'Route Code,Route Name,Driver / Lorry,Customers,Total Bills,Total Sales,Cash Collected,Credit Given\n';
       routeSummaries.forEach((r) => {
         csvContent += `"${r.code}","${r.name}","${r.lorry?.vehicleNumber || ''}",${r.customerCount},${r.totalBills},${r.totalSales},${r.totalCash},${r.totalCredit}\n`;
+      });
+    } else if (activeTab === 'ITEM_SALES') {
+      csvContent += 'SKU,Product Name,Category,Unit,Bills,Billed Qty,Free Qty,Total Qty,Revenue\n';
+      itemWiseSalesReport.items.forEach((i) => {
+        csvContent += `"${i.sku}","${i.name}","${i.category}","${i.unit}",${i.billCount},${i.billedQty},${i.freeQty},${i.totalQty},${i.revenue}\n`;
       });
     } else if (activeTab === 'SALES' && salesData?.orders) {
       csvContent += 'Bill Number,Paper Slip,Date,Client,Lorry,Subtotal,Discount,Net Total,Status\n';
@@ -244,6 +341,13 @@ export const Reports: React.FC = () => {
             <DollarSign className="w-3.5 h-3.5 text-amber-600" /> Driver Bills
           </button>
           <button
+            onClick={() => setActiveTab('ITEM_SALES')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${activeTab === 'ITEM_SALES' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-emerald-600" /> Item-Wise Sales
+          </button>
+          <button
             onClick={() => setActiveTab('STOCK')}
             className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${activeTab === 'STOCK' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -283,6 +387,7 @@ export const Reports: React.FC = () => {
                 {activeTab === 'REPS' && 'Sales Reps Quota Performance & Route Distribution Audit'}
                 {activeTab === 'ROUTES' && `${routeSummaries.length || 3} Routes Distribution Performance Analysis`}
                 {activeTab === 'SALES' && 'Daily Driver Sales Bills Log'}
+                {activeTab === 'ITEM_SALES' && 'Item-Wise Sales & Quantities Summary'}
                 {activeTab === 'STOCK' && 'Central Warehouse Stock Movements (Inbounds, Loads, Returns)'}
                 {activeTab === 'BALANCES' && 'Route Retail Customer Credit Statements'}
               </h2>
@@ -1481,6 +1586,110 @@ export const Reports: React.FC = () => {
             </div>
           );
         })()}
+
+        {/* 2b. ITEM-WISE SALES */}
+        {activeTab === 'ITEM_SALES' && (
+          <div className="space-y-4">
+            {/* Minimal KPI Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3.5 bg-slate-50/80 border border-slate-200/80 rounded-2xl">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">SKUs Sold</span>
+                <span className="text-xl font-extrabold font-mono text-slate-900 mt-0.5 block">
+                  {itemWiseSalesReport.totalSkus}
+                </span>
+              </div>
+              <div className="p-3.5 bg-slate-50/80 border border-slate-200/80 rounded-2xl">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Billed Units</span>
+                <span className="text-xl font-extrabold font-mono text-blue-700 mt-0.5 block">
+                  {itemWiseSalesReport.totalBilledUnits.toLocaleString()}
+                </span>
+              </div>
+              <div className="p-3.5 bg-slate-50/80 border border-slate-200/80 rounded-2xl">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Free Issued</span>
+                <span className="text-xl font-extrabold font-mono text-emerald-600 mt-0.5 block">
+                  {itemWiseSalesReport.totalFreeUnits.toLocaleString()}
+                </span>
+              </div>
+              <div className="p-3.5 bg-slate-50/80 border border-slate-200/80 rounded-2xl">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Total Revenue</span>
+                <span className="text-xl font-extrabold font-mono text-slate-900 mt-0.5 block truncate">
+                  {formatMoney(itemWiseSalesReport.totalRevenue)}
+                </span>
+              </div>
+            </div>
+
+            {/* Clean Filter Bar */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 print:hidden">
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={itemSalesSearch}
+                  onChange={(e) => setItemSalesSearch(e.target.value)}
+                  placeholder="Search item name, SKU, category..."
+                  className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+              <select
+                value={itemSalesLorryFilter}
+                onChange={(e) => setItemSalesLorryFilter(e.target.value)}
+                className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              >
+                <option value="ALL">All Vehicles &amp; Counter</option>
+                {itemWiseSalesReport.channels.map(ch => (
+                  <option key={ch.id} value={ch.id}>{ch.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Clean Item-Wise Table */}
+            {itemWiseSalesReport.items.length === 0 ? (
+              <div className="py-12 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-2xl">
+                No item sales found for {getPresetLabel().toLowerCase()}.
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200/80 rounded-2xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50/80 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">
+                    <tr>
+                      <th className="py-3 px-4">Product &amp; SKU</th>
+                      <th className="py-3 px-4">Category</th>
+                      <th className="py-3 px-4 text-center">Bills</th>
+                      <th className="py-3 px-4 text-right">Billed Qty</th>
+                      <th className="py-3 px-4 text-right">Free Qty</th>
+                      <th className="py-3 px-4 text-right">Total Qty</th>
+                      <th className="py-3 px-4 text-right">Revenue</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {itemWiseSalesReport.items.map(row => (
+                      <tr key={row.productId} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3 px-4">
+                          <span className="font-bold text-slate-900 block">{row.name}</span>
+                          <span className="text-[10px] font-mono text-slate-400">{row.sku}</span>
+                        </td>
+                        <td className="py-3 px-4 text-slate-500">{row.category}</td>
+                        <td className="py-3 px-4 text-center font-mono font-semibold text-slate-600">{row.billCount}</td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                          {row.billedQty} <span className="text-[10px] font-normal text-slate-400">{row.unit}</span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-semibold text-emerald-600">
+                          {row.freeQty > 0 ? `+${row.freeQty}` : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-blue-700">
+                          {row.totalQty}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
+                          {formatMoney(row.revenue)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 3. SALES REPORT */}
         {activeTab === 'SALES' && salesData && (
