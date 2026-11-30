@@ -3009,6 +3009,15 @@ app.post('/api/products/bulk-import', async (req: Request, res: Response) => {
           }
         }
 
+        // Deduplicate tiers by minQty (latest wins) to avoid unique constraint errors
+        if (parsedTiers.length > 0) {
+          const tierMap = new Map<number, number>();
+          parsedTiers.forEach(t => tierMap.set(t.minQty, t.unitPrice));
+          parsedTiers = Array.from(tierMap.entries())
+            .map(([minQty, unitPrice]) => ({ minQty, unitPrice }))
+            .sort((a, b) => a.minQty - b.minQty);
+        }
+
         const existing = await tx.product.findUnique({
           where: { sku }
         });
@@ -3017,13 +3026,15 @@ app.post('/api/products/bulk-import', async (req: Request, res: Response) => {
           let newCurrentStock = existing.currentStock;
           let newFreeStock = existing.freeStock;
 
-          if (stockMode === 'INCREMENT') {
-            newCurrentStock = existing.currentStock + currentStock;
-            newFreeStock = existing.freeStock + freeStock;
-          } else {
-            // OVERWRITE: set to specified stock in CSV
-            newCurrentStock = currentStock;
-            newFreeStock = freeStock;
+          if (!item.skipStockUpdate) {
+            if (stockMode === 'INCREMENT') {
+              newCurrentStock = existing.currentStock + currentStock;
+              newFreeStock = existing.freeStock + freeStock;
+            } else {
+              // OVERWRITE: set to specified stock in CSV
+              newCurrentStock = currentStock;
+              newFreeStock = freeStock;
+            }
           }
 
           const stockDiff = newCurrentStock - existing.currentStock;
@@ -3034,13 +3045,13 @@ app.post('/api/products/bulk-import', async (req: Request, res: Response) => {
             data: {
               name,
               barcode: barcode !== null ? barcode : existing.barcode,
-              category: category || existing.category,
-              unit: unit || existing.unit,
+              category: item.category ? category : existing.category,
+              unit: item.unit ? unit : existing.unit,
               costPrice: costPrice > 0 ? costPrice : existing.costPrice,
               unitPrice: unitPrice > 0 ? unitPrice : existing.unitPrice,
               currentStock: newCurrentStock,
               freeStock: newFreeStock,
-              minStockAlert,
+              minStockAlert: item.minStockAlert !== undefined ? minStockAlert : existing.minStockAlert,
               freeRatioBuy,
               freeRatioGet,
               isRawMaterial

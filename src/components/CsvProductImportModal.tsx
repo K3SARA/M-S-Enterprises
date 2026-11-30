@@ -34,6 +34,7 @@ interface ParsedProductRow {
   minStockAlert: number;
   barcode?: string;
   priceTiers?: string;
+  hasStockColumn?: boolean;
   isExisting: boolean;
   isValid: boolean;
   errorMessage?: string;
@@ -145,6 +146,8 @@ export const CsvProductImportModal: React.FC<CsvProductImportModalProps> = ({
     if (['minstockalert', 'minstock', 'minalert', 'alertqty', 'reorderlevel'].includes(clean)) return 'minStockAlert';
     if (['barcode', 'barcodeno', 'ean', 'upc'].includes(clean)) return 'barcode';
     if (['pricetiers', 'tiers', 'pricingtiers', 'volumetiers', 'volumepricing', 'tierprices', 'breaks'].includes(clean)) return 'priceTiers';
+    if (['minqty', 'tierminqty', 'minimumqty', 'qtybreak', 'minquantity'].includes(clean)) return 'minQty';
+    if (['tierlabel', 'tiername', 'label'].includes(clean)) return 'tierLabel';
     return clean;
   };
 
@@ -176,7 +179,32 @@ export const CsvProductImportModal: React.FC<CsvProductImportModalProps> = ({
         headerMap[index] = normalizeHeaderKey(h);
       });
 
-      const parsed: ParsedProductRow[] = [];
+      const headerKeys = new Set(Object.values(headerMap));
+      const hasStockColumn = headerKeys.has('currentStock');
+      const hasMinQtyColumn = headerKeys.has('minQty');
+
+      const groupedBySku = new Map<
+        string,
+        {
+          rowNumber: number;
+          sku: string;
+          name: string;
+          category: string;
+          unit: string;
+          costPrice: number;
+          unitPrice: number;
+          currentStock: number;
+          freeStock: number;
+          minStockAlert: number;
+          barcode?: string;
+          tiersMap: Map<number, number>;
+          rawPriceTiers?: string;
+          isExisting: boolean;
+          isValid: boolean;
+          errorMessage: string;
+        }
+      >();
+      const invalidRows: ParsedProductRow[] = [];
 
       for (let i = 1; i < lines.length; i++) {
         const rowVals = parseCsvLine(lines[i]);
@@ -190,49 +218,108 @@ export const CsvProductImportModal: React.FC<CsvProductImportModalProps> = ({
 
         const sku = String(rowObj.sku || '').trim().toUpperCase();
         const name = String(rowObj.name || '').trim();
-        const category = String(rowObj.category || 'General').trim();
-        const unit = String(rowObj.unit || 'Unit').trim();
-        const costPrice = parseFloat(rowObj.costPrice || '0') || 0;
+        const existingProd = existingSkuMap.get(sku);
+        const category = String(rowObj.category || existingProd?.category || 'General').trim();
+        const unit = String(rowObj.unit || existingProd?.unit || 'Unit').trim();
+        const costPrice = parseFloat(rowObj.costPrice || '0') || existingProd?.costPrice || 0;
         const unitPrice = parseFloat(rowObj.unitPrice || '0') || 0;
-        const currentStock = parseInt(rowObj.currentStock || '0', 10) || 0;
-        const freeStock = parseInt(rowObj.freeStock || '0', 10) || 0;
-        const minStockAlert = parseInt(rowObj.minStockAlert || '10', 10) || 10;
-        const barcode = rowObj.barcode ? String(rowObj.barcode).trim() : undefined;
-        const priceTiers = rowObj.priceTiers ? String(rowObj.priceTiers).trim() : undefined;
+        const currentStock = hasStockColumn
+          ? parseInt(rowObj.currentStock || '0', 10) || 0
+          : existingProd?.currentStock ?? 0;
+        const freeStock = headerKeys.has('freeStock')
+          ? parseInt(rowObj.freeStock || '0', 10) || 0
+          : existingProd?.freeStock ?? 0;
+        const minStockAlert = parseInt(rowObj.minStockAlert || String(existingProd?.minStockAlert || 10), 10) || 10;
+        const barcode = rowObj.barcode ? String(rowObj.barcode).trim() : existingProd?.barcode || undefined;
+        const rawPriceTiers = rowObj.priceTiers ? String(rowObj.priceTiers).trim() : undefined;
+        const rowMinQty = hasMinQtyColumn ? parseInt(rowObj.minQty || '0', 10) || 0 : 0;
 
-        const isExisting = existingSkuMap.has(sku);
-        let isValid = true;
-        let errorMessage = '';
-
-        if (!sku) {
-          isValid = false;
-          errorMessage = 'Missing SKU';
-        } else if (!name) {
-          isValid = false;
-          errorMessage = 'Missing Product Name';
-        } else if (unitPrice < 0) {
-          isValid = false;
-          errorMessage = 'Selling price cannot be negative';
+        if (!sku || !name || unitPrice < 0) {
+          invalidRows.push({
+            rowNumber: i + 1,
+            sku,
+            name,
+            category,
+            unit,
+            costPrice,
+            unitPrice,
+            currentStock,
+            freeStock,
+            minStockAlert,
+            barcode,
+            hasStockColumn,
+            isExisting: Boolean(existingProd),
+            isValid: false,
+            errorMessage: !sku ? 'Missing SKU' : !name ? 'Missing Product Name' : 'Selling price cannot be negative'
+          });
+          continue;
         }
 
-        parsed.push({
-          rowNumber: i + 1,
-          sku,
-          name,
-          category,
-          unit,
-          costPrice,
-          unitPrice,
-          currentStock,
-          freeStock,
-          minStockAlert,
-          barcode,
-          priceTiers,
-          isExisting,
-          isValid,
-          errorMessage
-        });
+        let entry = groupedBySku.get(sku);
+        if (!entry) {
+          entry = {
+            rowNumber: i + 1,
+            sku,
+            name,
+            category,
+            unit,
+            costPrice,
+            unitPrice: rowMinQty > 1 ? existingProd?.unitPrice || unitPrice : unitPrice,
+            currentStock,
+            freeStock,
+            minStockAlert,
+            barcode,
+            tiersMap: new Map<number, number>(),
+            rawPriceTiers,
+            isExisting: Boolean(existingProd),
+            isValid: true,
+            errorMessage: ''
+          };
+          groupedBySku.set(sku, entry);
+        }
+
+        // Merge tier rows for the same SKU (no duplicate products)
+        if (hasMinQtyColumn && rowMinQty > 1 && unitPrice > 0) {
+          entry.tiersMap.set(rowMinQty, unitPrice);
+          if (!existingProd && entry.unitPrice <= 0) {
+            entry.unitPrice = unitPrice;
+          }
+        } else if (hasMinQtyColumn && rowMinQty <= 1 && unitPrice > 0) {
+          entry.unitPrice = unitPrice;
+        } else if (rawPriceTiers) {
+          entry.rawPriceTiers = rawPriceTiers;
+        }
       }
+
+      const parsed: ParsedProductRow[] = [
+        ...Array.from(groupedBySku.values()).map(g => {
+          const tierEntries = Array.from(g.tiersMap.entries()).sort((a, b) => a[0] - b[0]);
+          const formattedTiers =
+            tierEntries.length > 0
+              ? tierEntries.map(([q, p]) => `${q}:${p}`).join('|')
+              : g.rawPriceTiers;
+
+          return {
+            rowNumber: g.rowNumber,
+            sku: g.sku,
+            name: g.name,
+            category: g.category,
+            unit: g.unit,
+            costPrice: g.costPrice,
+            unitPrice: g.unitPrice,
+            currentStock: g.currentStock,
+            freeStock: g.freeStock,
+            minStockAlert: g.minStockAlert,
+            barcode: g.barcode,
+            priceTiers: formattedTiers,
+            hasStockColumn,
+            isExisting: g.isExisting,
+            isValid: g.isValid,
+            errorMessage: g.errorMessage
+          };
+        }),
+        ...invalidRows
+      ];
 
       setParsedRows(parsed);
     };
@@ -264,7 +351,8 @@ export const CsvProductImportModal: React.FC<CsvProductImportModalProps> = ({
           freeStock: r.freeStock,
           minStockAlert: r.minStockAlert,
           barcode: r.barcode,
-          priceTiers: r.priceTiers
+          priceTiers: r.priceTiers,
+          skipStockUpdate: !r.hasStockColumn
         })),
         stockMode
       };
@@ -479,7 +567,14 @@ export const CsvProductImportModal: React.FC<CsvProductImportModalProps> = ({
                           )}
                         </td>
                         <td className="py-2 px-3 font-mono font-bold text-slate-900">{row.sku}</td>
-                        <td className="py-2 px-3">{row.name}</td>
+                        <td className="py-2 px-3">
+                          <div>{row.name}</div>
+                          {row.priceTiers && (
+                            <div className="text-[10px] font-mono text-indigo-600 mt-0.5">
+                              Tiers: {row.priceTiers.split('|').join(' • ')}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 px-3 text-slate-500">{row.category}</td>
                         <td className="py-2 px-3 text-right font-mono text-slate-600">{formatMoney(row.costPrice)}</td>
                         <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">{formatMoney(row.unitPrice)}</td>
