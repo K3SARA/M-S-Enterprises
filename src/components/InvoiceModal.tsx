@@ -16,7 +16,6 @@ import {
   printToBluetoothThermalPrinter,
   executeSystemPrint,
   build80mmEscPosReceipt,
-  getEscPosLogoBytes,
   getLastUsedPrinter
 } from '../utils/bluetoothPrinter';
 import { BluetoothPrinterModal } from './BluetoothPrinterModal';
@@ -80,8 +79,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
   const handleBluetoothPrint = async () => {
     if (!activeOrder) return;
-    const logoBytes = await getEscPosLogoBytes();
-    const bytes = build80mmEscPosReceipt(activeOrder, companySettings, logoBytes);
+    const bytes = build80mmEscPosReceipt(activeOrder, companySettings);
     setReceiptBytes(bytes);
 
     if (Capacitor.isNativePlatform()) {
@@ -200,10 +198,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             {Capacitor.isNativePlatform() && (
               <button
                 type="button"
-                onClick={async () => {
+                onClick={() => {
                   if (activeOrder) {
-                    const logoBytes = await getEscPosLogoBytes();
-                    setReceiptBytes(build80mmEscPosReceipt(activeOrder, companySettings, logoBytes));
+                    setReceiptBytes(build80mmEscPosReceipt(activeOrder, companySettings));
                   }
                   setShowBtPicker(true);
                 }}
@@ -260,17 +257,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                80MM THERMAL RECEIPT LAYOUT (OPTIMIZED FOR BLUETOOTH PRINTERS)
                ======================================================== */
             <div className="receipt-80mm max-w-[320px] w-full mx-auto bg-white p-3.5 sm:p-4 shadow-sm border border-slate-200 rounded-xl text-black font-mono text-[11px] leading-tight select-text">
-              {/* Receipt Logo & Header */}
+              {/* Receipt Header */}
               <div className="text-center space-y-1 pb-2">
-                {/* M&S Enterprises Logo */}
-                <div className="flex justify-center mb-1.5">
-                  <img
-                    src="/ms-logo.png"
-                    alt="M&S Enterprises"
-                    className="w-16 h-16 sm:w-20 sm:h-20 object-contain mx-auto rounded-xl border border-slate-200/60 shadow-2xs print:border-none"
-                  />
-                </div>
-
                 <h2 className="text-sm sm:text-base font-black tracking-wider uppercase text-black leading-tight">
                   {companySettings?.companyName || 'M&S Enterprises'}
                 </h2>

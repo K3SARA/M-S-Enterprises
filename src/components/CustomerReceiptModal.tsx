@@ -6,7 +6,6 @@ import {
   executeSystemPrint,
   printPaymentReceiptToBluetooth,
   build80mmEscPosPaymentReceipt,
-  getEscPosLogoBytes,
   getLastUsedPrinter
 } from '../utils/bluetoothPrinter';
 import { BluetoothPrinterModal } from './BluetoothPrinterModal';
@@ -42,8 +41,7 @@ export const CustomerReceiptModal: React.FC<CustomerReceiptModalProps> = ({
 
   const handleBluetoothPrint = async () => {
     if (!payment) return;
-    const logoBytes = await getEscPosLogoBytes();
-    const bytes = build80mmEscPosPaymentReceipt(payment, undefined, logoBytes);
+    const bytes = build80mmEscPosPaymentReceipt(payment);
     setReceiptBytes(bytes);
 
     if (Capacitor.isNativePlatform()) {
@@ -111,13 +109,6 @@ export const CustomerReceiptModal: React.FC<CustomerReceiptModalProps> = ({
         <div ref={receiptRef} className="p-6 space-y-5 overflow-y-auto print:p-0">
           {/* Business Header */}
           <div className="text-center pb-4 border-b border-dashed border-slate-200">
-            <div className="flex justify-center mb-1.5">
-              <img
-                src="/ms-logo.png"
-                alt="M&S Enterprises"
-                className="w-16 h-16 object-contain rounded-xl border border-slate-100 shadow-2xs"
-              />
-            </div>
             <h2 className="text-base font-black text-slate-900 uppercase tracking-tight">
               M&S Enterprises
             </h2>
