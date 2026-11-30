@@ -86,7 +86,6 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [showQuickFill, setShowQuickFill] = useState(false);
 
   // Server Settings Modal State
   const [showServerModal, setShowServerModal] = useState(false);
@@ -237,46 +236,6 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
           Wholesale Distribution &bull; Himbutana, Angoda
         </p>
 
-        {/* Portal Quick Selector Tabs */}
-        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl mb-5 text-[11px] font-semibold text-slate-600">
-          <button
-            type="button"
-            onClick={() => {
-              setUsername('supplier');
-              setPassword('supplier123');
-            }}
-            className={`py-1.5 px-1 rounded text-center transition cursor-pointer ${
-              username === 'supplier' ? 'bg-white text-slate-900 shadow-2xs font-bold' : 'hover:text-slate-900'
-            }`}
-          >
-            🏢 Supplier
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setUsername('admin');
-              setPassword('admin123');
-            }}
-            className={`py-1.5 px-1 rounded text-center transition cursor-pointer ${
-              username === 'admin' ? 'bg-white text-slate-900 shadow-2xs font-bold' : 'hover:text-slate-900'
-            }`}
-          >
-            🏭 Agency ERP
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setUsername('navin');
-              setPassword('navin123');
-            }}
-            className={`py-1.5 px-1 rounded text-center transition cursor-pointer ${
-              username === 'navin' ? 'bg-white text-slate-900 shadow-2xs font-bold' : 'hover:text-slate-900'
-            }`}
-          >
-            🚚 Sales Rep
-          </button>
-        </div>
-
         {/* Error Alert */}
         {errorMessage && (
           <div className="mb-5 p-3 bg-rose-50 border border-rose-200 rounded text-rose-700 text-xs flex items-center gap-2">
@@ -337,13 +296,6 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               />
               <span>Remember Me</span>
             </label>
-            <button
-              type="button"
-              onClick={() => setShowQuickFill(!showQuickFill)}
-              className="hover:text-slate-700 transition cursor-pointer italic"
-            >
-              Quick Demo Fill
-            </button>
           </div>
 
           {/* Log in Button */}
@@ -405,42 +357,6 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               M&amp;S Enterprises Management Console
             </span>
           </div>
-
-          {/* Quick Demo Credentials Drawer */}
-          {showQuickFill && (
-            <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap gap-1.5 justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setUsername('supplier');
-                  setPassword('supplier123');
-                }}
-                className="px-2.5 py-1 text-[11px] rounded bg-blue-50 hover:bg-blue-100 text-[#0C3B9B] font-bold transition cursor-pointer"
-              >
-                Supplier (supplier / supplier123)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setUsername('admin');
-                  setPassword('admin123');
-                }}
-                className="px-2.5 py-1 text-[11px] rounded bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold transition cursor-pointer"
-              >
-                Admin (admin / admin123)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setUsername('navin');
-                  setPassword('navin123');
-                }}
-                className="px-2.5 py-1 text-[11px] rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition cursor-pointer"
-              >
-                Rep (navin / navin123)
-              </button>
-            </div>
-          )}
         </form>
       </div>
 
