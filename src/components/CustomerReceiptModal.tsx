@@ -6,6 +6,7 @@ import {
   executeSystemPrint,
   printPaymentReceiptToBluetooth,
   build80mmEscPosPaymentReceipt,
+  getEscPosLogoBytes,
   getLastUsedPrinter
 } from '../utils/bluetoothPrinter';
 import { BluetoothPrinterModal } from './BluetoothPrinterModal';
@@ -41,7 +42,8 @@ export const CustomerReceiptModal: React.FC<CustomerReceiptModalProps> = ({
 
   const handleBluetoothPrint = async () => {
     if (!payment) return;
-    const bytes = build80mmEscPosPaymentReceipt(payment);
+    const logoBytes = await getEscPosLogoBytes();
+    const bytes = build80mmEscPosPaymentReceipt(payment, undefined, logoBytes);
     setReceiptBytes(bytes);
 
     if (Capacitor.isNativePlatform()) {

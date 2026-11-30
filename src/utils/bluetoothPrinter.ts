@@ -134,10 +134,89 @@ function encodeText(text: string): Uint8Array {
   return encoder.encode(text);
 }
 
+let cachedEscPosLogoBytes: number[] | null = null;
+
+/**
+ * Loads /ms-logo.png and converts it into an ESC/POS GS v 0 monochrome raster bitmap.
+ * Cached in memory after first load so subsequent prints are instant.
+ */
+export async function getEscPosLogoBytes(): Promise<number[]> {
+  if (cachedEscPosLogoBytes) return cachedEscPosLogoBytes;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return [];
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to load /ms-logo.png'));
+      el.src = '/ms-logo.png';
+    });
+
+    const targetWidth = 160; // Multiple of 8, clean centered size on 80mm (576px) / 58mm (384px) paper
+    const scale = targetWidth / (img.naturalWidth || 160);
+    const targetHeight = Math.max(16, Math.round((img.naturalHeight || 160) * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return [];
+
+    // White background so transparent PNG edges don't print black
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetWidth, targetHeight);
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+    const { data } = ctx.getImageData(0, 0, targetWidth, targetHeight);
+    const widthBytes = targetWidth / 8;
+    const xL = widthBytes & 0xff;
+    const xH = (widthBytes >> 8) & 0xff;
+    const yL = targetHeight & 0xff;
+    const yH = (targetHeight >> 8) & 0xff;
+
+    // GS v 0 m xL xH yL yH d1...dk
+    const bytes: number[] = [0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH];
+
+    for (let y = 0; y < targetHeight; y++) {
+      for (let bx = 0; bx < widthBytes; bx++) {
+        let byteVal = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          const x = bx * 8 + bit;
+          const idx = (y * targetWidth + x) * 4;
+          const a = data[idx + 3];
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          // Blend against white if semi-transparent
+          const alpha = a / 255;
+          const wr = r * alpha + 255 * (1 - alpha);
+          const wg = g * alpha + 255 * (1 - alpha);
+          const wb = b * alpha + 255 * (1 - alpha);
+          const lum = 0.299 * wr + 0.587 * wg + 0.114 * wb;
+          if (lum < 155) {
+            byteVal |= 1 << (7 - bit);
+          }
+        }
+        bytes.push(byteVal);
+      }
+    }
+
+    cachedEscPosLogoBytes = bytes;
+    return bytes;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Build ESC/POS Byte Buffer for 80mm Thermal Receipt
  */
-export function build80mmEscPosReceipt(order: Order, settings?: SystemSettings | null): Uint8Array {
+export function build80mmEscPosReceipt(
+  order: Order,
+  settings?: SystemSettings | null,
+  logoBytes?: number[]
+): Uint8Array {
   const chunks: number[] = [];
 
   const addBytes = (bytes: number[]) => {
@@ -161,6 +240,10 @@ export function build80mmEscPosReceipt(order: Order, settings?: SystemSettings |
 
   // 2. Header (Centered, bold)
   addBytes(COMMANDS.ALIGN_CENTER);
+  if (logoBytes && logoBytes.length > 0) {
+    addBytes(logoBytes);
+    addBytes(COMMANDS.LINE_FEED);
+  }
   addBytes(COMMANDS.DOUBLE_SIZE);
   addBytes(COMMANDS.BOLD_ON);
   addLine(settings?.companyName || 'M&S Enterprises');
@@ -574,7 +657,8 @@ export function build80mmEscPosBillsSummary(
  */
 export function build80mmEscPosPaymentReceipt(
   payment: CustomerPayment,
-  settings?: SystemSettings | null
+  settings?: SystemSettings | null,
+  logoBytes?: number[]
 ): Uint8Array {
   const chunks: number[] = [];
   const addBytes = (bytes: number[]) => { for (const b of bytes) chunks.push(b); };
@@ -589,6 +673,10 @@ export function build80mmEscPosPaymentReceipt(
 
   addBytes(COMMANDS.INIT);
   addBytes(COMMANDS.ALIGN_CENTER);
+  if (logoBytes && logoBytes.length > 0) {
+    addBytes(logoBytes);
+    addBytes(COMMANDS.LINE_FEED);
+  }
   addBytes(COMMANDS.DOUBLE_SIZE);
   addBytes(COMMANDS.BOLD_ON);
   addLine(settings?.companyName || 'M&S Enterprises');
@@ -845,7 +933,8 @@ export async function printToBluetoothThermalPrinter(
   targetAddress?: string
 ): Promise<{ success: boolean; message: string; needsPicker?: boolean; devices?: BluetoothDeviceInfo[] }> {
   try {
-    const receiptData = build80mmEscPosReceipt(order, settings);
+    const logoBytes = await getEscPosLogoBytes();
+    const receiptData = build80mmEscPosReceipt(order, settings, logoBytes);
     return await sendEscPosToBluetoothDevice(receiptData, onStatusChange, targetAddress);
   } catch (err: any) {
     return { success: false, message: err?.message || 'Bluetooth printing failed' };
@@ -879,7 +968,8 @@ export async function printPaymentReceiptToBluetooth(
   targetAddress?: string
 ): Promise<{ success: boolean; message: string; needsPicker?: boolean; devices?: BluetoothDeviceInfo[] }> {
   try {
-    const receiptBytes = build80mmEscPosPaymentReceipt(payment, settings);
+    const logoBytes = await getEscPosLogoBytes();
+    const receiptBytes = build80mmEscPosPaymentReceipt(payment, settings, logoBytes);
     return await sendEscPosToBluetoothDevice(receiptBytes, onStatusChange, targetAddress);
   } catch (err: any) {
     return { success: false, message: err?.message || 'Bluetooth printing failed' };

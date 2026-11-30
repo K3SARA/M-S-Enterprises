@@ -16,6 +16,7 @@ import {
   printToBluetoothThermalPrinter,
   executeSystemPrint,
   build80mmEscPosReceipt,
+  getEscPosLogoBytes,
   getLastUsedPrinter
 } from '../utils/bluetoothPrinter';
 import { BluetoothPrinterModal } from './BluetoothPrinterModal';
@@ -79,7 +80,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
   const handleBluetoothPrint = async () => {
     if (!activeOrder) return;
-    const bytes = build80mmEscPosReceipt(activeOrder, companySettings);
+    const logoBytes = await getEscPosLogoBytes();
+    const bytes = build80mmEscPosReceipt(activeOrder, companySettings, logoBytes);
     setReceiptBytes(bytes);
 
     if (Capacitor.isNativePlatform()) {
@@ -198,9 +200,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             {Capacitor.isNativePlatform() && (
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (activeOrder) {
-                    setReceiptBytes(build80mmEscPosReceipt(activeOrder, companySettings));
+                    const logoBytes = await getEscPosLogoBytes();
+                    setReceiptBytes(build80mmEscPosReceipt(activeOrder, companySettings, logoBytes));
                   }
                   setShowBtPicker(true);
                 }}
