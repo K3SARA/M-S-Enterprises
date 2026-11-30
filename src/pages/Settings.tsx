@@ -58,6 +58,13 @@ export const Settings: React.FC = () => {
   const [backupSuccess, setBackupSuccess] = useState<string | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
 
+  // Factory Reset / Wipe All Data Modal State
+  const [showResetModal, setShowResetModal] = useState(false);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetSystemSettings, setResetSystemSettings] = useState(true);
+  const [wipingApp, setWipingApp] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+
   // Edit Lorry Modal State
   const [editingLorry, setEditingLorry] = useState<Lorry | null>(null);
   const [isNewLorry, setIsNewLorry] = useState(false);
@@ -291,23 +298,45 @@ export const Settings: React.FC = () => {
     }
   };
 
-  const handleWipeDatabase = async () => {
-    const confirmed = window.confirm(
-      '⚠️ WARNING: Are you sure you want to completely wipe all demo data?\n\nThis will permanently delete all products, customers, bills, payments, and expenses, leaving a clean business database with only your Administrator login.'
-    );
-    if (!confirmed) return;
+  const handleOpenResetModal = () => {
+    setResetConfirmText('');
+    setResetSystemSettings(true);
+    setResetError(null);
+    setShowResetModal(true);
+  };
+
+  const handleConfirmWipeApp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (resetConfirmText.trim().toUpperCase() !== 'RESET') {
+      setResetError('Please type RESET to confirm wiping all application data.');
+      return;
+    }
 
     try {
-      setImportingBackup(true);
+      setWipingApp(true);
+      setResetError(null);
       setBackupError(null);
-      const res = await BackupService.wipeDatabase();
+
+      const res = await BackupService.wipeDatabase({ resetSettings: resetSystemSettings });
+
+      // Clear local cached drafts / offline queues while preserving API server URL config
+      const preservedKeys = new Set(['ms_api_url', 'api_base_url', 'server_url']);
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && !preservedKeys.has(key)) {
+          localStorage.removeItem(key);
+        }
+      }
+
+      setShowResetModal(false);
       setBackupSuccess(res.message);
-      setTimeout(() => setBackupSuccess(null), 8000);
-      await loadData();
+      setTimeout(() => {
+        window.location.href = '/';
+      }, 1200);
     } catch (err: any) {
-      setBackupError('Failed to wipe database: ' + (err.response?.data?.error || err.message));
+      setResetError('Failed to reset app: ' + (err.response?.data?.error || err.message));
     } finally {
-      setImportingBackup(false);
+      setWipingApp(false);
     }
   };
 
@@ -1099,20 +1128,24 @@ export const Settings: React.FC = () => {
           </div>
         </div>
 
-        {/* Clear Demo Data */}
-        <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {/* Factory Reset / Wipe All Data */}
+        <div className="pt-4 border-t border-rose-100 bg-rose-50/50 -mx-5 sm:-mx-6 -mb-5 sm:-mb-6 px-5 sm:px-6 py-4 rounded-b-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <span className="text-xs font-bold text-slate-800 block">Clear All Demo & Test Data</span>
-            <span className="text-[11px] text-slate-400">Purge all sample customers, bills, products, and expenses to start completely fresh. Keeps your admin login.</span>
+            <span className="text-xs font-extrabold text-rose-900 block">
+              Reset App &amp; Wipe All Data (Start From Beginning)
+            </span>
+            <span className="text-[11px] text-rose-700/80 block mt-0.5">
+              Permanently deletes all products, price tiers, customers, bills, pre-orders, payments, bank accounts, routes, lorries, staff, and expenses. Restores default Admin login (<span className="font-mono font-bold">admin / admin123</span>).
+            </span>
           </div>
           <button
             type="button"
-            onClick={handleWipeDatabase}
-            disabled={importingBackup}
-            className="py-2 px-3.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-xl flex items-center gap-1.5 transition shrink-0 self-start sm:self-auto cursor-pointer"
+            onClick={handleOpenResetModal}
+            disabled={importingBackup || wipingApp}
+            className="py-2.5 px-4 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-sm transition shrink-0 self-start sm:self-auto cursor-pointer disabled:opacity-50"
           >
-            <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-            <span>Wipe Demo Data</span>
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Reset App (Wipe All Data)</span>
           </button>
         </div>
       </div>
@@ -1577,6 +1610,101 @@ export const Settings: React.FC = () => {
                 >
                   <Save className="w-4 h-4" />
                   {savingRep ? 'Saving Rep...' : isNewRep ? 'Register Rep' : 'Update Rep & Targets'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* FACTORY RESET / WIPE ALL DATA CONFIRMATION MODAL */}
+      {showResetModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full shadow-2xl border border-rose-200 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="p-5 border-b border-rose-100 bg-rose-50 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-rose-950 text-base">Reset App &amp; Wipe All Data</h3>
+                  <p className="text-[11px] text-rose-700 font-medium">This action cannot be undone</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !wipingApp && setShowResetModal(false)}
+                className="p-1.5 rounded-lg text-rose-400 hover:text-rose-700 hover:bg-rose-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmWipeApp} className="p-5 space-y-4">
+              {resetError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold px-3 py-2.5 rounded-xl flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{resetError}</span>
+                </div>
+              )}
+
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs text-slate-600 space-y-1.5">
+                <p className="font-bold text-slate-800">What will be permanently deleted:</p>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  <li>All Products, Stock Movements, Recipes &amp; Price Tiers</li>
+                  <li>All Customers, Bills, Pre-Orders, Returns &amp; Payments</li>
+                  <li>All Lorries, Routes, Loadings, Stock Transfers &amp; GPS Logs</li>
+                  <li>All Suppliers, Purchase Orders, Expenses &amp; Bank Accounts</li>
+                  <li>All Staff, Attendance, Payroll &amp; Rep Accounts</li>
+                </ul>
+                <p className="text-[11px] text-slate-500 pt-1">
+                  Tip: Download a <span className="font-bold text-slate-700">Full Backup (.json)</span> first if you might want to restore later.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resetSystemSettings}
+                  onChange={e => setResetSystemSettings(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <span className="text-xs text-slate-700">
+                  <span className="font-bold block">Also reset Company &amp; System Settings</span>
+                  <span className="text-[11px] text-slate-400">Restores default company info, credit limits, and admin passcode.</span>
+                </span>
+              </label>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Type <span className="font-mono text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded">RESET</span> to confirm
+                </label>
+                <input
+                  type="text"
+                  value={resetConfirmText}
+                  onChange={e => setResetConfirmText(e.target.value)}
+                  placeholder="Type RESET"
+                  autoFocus
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono font-bold text-slate-900 focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 outline-none uppercase"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={wipingApp}
+                  onClick={() => setShowResetModal(false)}
+                  className="px-4 py-2.5 text-slate-600 hover:text-slate-800 font-semibold text-xs rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={wipingApp || resetConfirmText.trim().toUpperCase() !== 'RESET'}
+                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm rounded-xl shadow-sm transition disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  {wipingApp ? 'Wiping All Data...' : 'Wipe Everything & Reset'}
                 </button>
               </div>
             </form>
