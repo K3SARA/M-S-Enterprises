@@ -22,7 +22,7 @@ declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
-      authUser?: { id: string; role: string; username: string; fullName: string };
+      authUser?: { id: string; role: string; username: string; fullName: string; distributorId: string | null };
     }
   }
 }
@@ -34,7 +34,6 @@ const HOST = process.env.HOST || '0.0.0.0';
 app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
-
 // Request logging in dev
 app.use((req, _res, next) => {
   // Path only: query strings can carry the live-sync token
@@ -71,11 +70,19 @@ const PUBLIC_API_PATHS = new Set([
   '/events/version'
 ]);
 
-function isAdminOnlyRoute(method: string, p: string): boolean {
+/**
+ * Roles allowed to call a route, or null when any signed-in user may.
+ * Branch admins (DISTRIBUTOR) may manage reps of their own branch through /users;
+ * the per-user checks live in the /users handlers.
+ */
+function allowedRolesFor(method: string, p: string): string[] | null {
   const under = (base: string) => p === base || p.startsWith(`${base}/`);
-  if (under('/users') || under('/backup') || under('/database')) return true;
-  if (under('/settings') && method !== 'GET') return true;
-  return false;
+  if (under('/backup') || under('/database')) return ['ADMIN'];
+  if (under('/settings') && method !== 'GET') return ['ADMIN'];
+  if (under('/users')) return ['ADMIN', 'DISTRIBUTOR'];
+  if (under('/distributors/comparison')) return ['ADMIN', 'SUPPLIER', 'DISTRIBUTOR'];
+  if (under('/distributors') || under('/supplier-portal') || under('/supplier')) return ['ADMIN', 'SUPPLIER'];
+  return null;
 }
 
 app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
@@ -96,17 +103,38 @@ app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = await prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, role: true, status: true, username: true, fullName: true, password: true }
+      select: { id: true, role: true, status: true, username: true, fullName: true, password: true, distributorId: true }
     });
     // Rejects deleted or deactivated users, and tokens issued before a password change
     if (!user || user.status !== 'ACTIVE' || passwordFingerprint(user.password) !== payload.pwf) {
       return res.status(401).json({ error: 'Your session has expired. Please log in again.', code: 'AUTH_REQUIRED' });
     }
 
-    req.authUser = { id: user.id, role: user.role, username: user.username, fullName: user.fullName };
+    req.authUser = {
+      id: user.id,
+      role: user.role,
+      username: user.username,
+      fullName: user.fullName,
+      distributorId: user.distributorId || null
+    };
 
-    if (isAdminOnlyRoute(req.method, req.path) && user.role !== 'ADMIN') {
-      return res.status(403).json({ error: 'Only an administrator can do this.', code: 'FORBIDDEN' });
+    const roles = allowedRolesFor(req.method, req.path);
+    if (roles && !roles.includes(user.role)) {
+      return res.status(403).json({ error: 'You do not have permission to do this.', code: 'FORBIDDEN' });
+    }
+
+    // Identity and branch headers come from the verified token only, never from the client.
+    delete req.headers['x-distributor-id'];
+    req.headers['x-user-id'] = user.id;
+    req.headers['x-user-role'] = user.role;
+    // Branch-bound users (branch admins and their reps) are pinned to their own branch,
+    // whatever distributorId they put in the query string or body.
+    if (user.distributorId) {
+      req.headers['x-distributor-id'] = user.distributorId;
+      (req.query as Record<string, unknown>).distributorId = user.distributorId;
+      if (req.body && typeof req.body === 'object' && !Array.isArray(req.body) && 'distributorId' in req.body) {
+        req.body.distributorId = user.distributorId;
+      }
     }
     next();
   } catch (err) {
@@ -674,7 +702,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
             route: true
           }
         },
-        supplier: true
+        supplier: true,
+        distributor: true
       }
     });
 
@@ -697,10 +726,18 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
         id: user.id,
         username: user.username,
         fullName: user.fullName,
-        role: user.role, // 'ADMIN' | 'REP' | 'SUPPLIER'
+        role: user.role, // 'ADMIN' | 'REP' | 'SUPPLIER' | 'DISTRIBUTOR'
         phone: user.phone,
         lorryId: user.lorryId,
         supplierId: user.supplierId,
+        distributorId: user.distributorId,
+        distributor: user.distributor ? {
+          id: user.distributor.id,
+          code: user.distributor.code,
+          name: user.distributor.name,
+          phone: user.distributor.phone,
+          city: user.distributor.city
+        } : null,
         supplier: user.supplier ? {
           id: user.supplier.id,
           code: user.supplier.code,
@@ -726,11 +763,22 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 });
 
 // List users (for admin management) with performance targets & progress
-app.get('/api/users', async (_req: Request, res: Response) => {
+app.get('/api/users', async (req: Request, res: Response) => {
   try {
+    const scopeDistributorId =
+      (typeof req.query.distributorId === 'string' && req.query.distributorId) ||
+      (typeof req.headers['x-distributor-id'] === 'string' && req.headers['x-distributor-id']) ||
+      undefined;
+    const where: any = {};
+    if (scopeDistributorId) {
+      where.distributorId = scopeDistributorId;
+    }
+
     const users = await prisma.user.findMany({
+      where,
       include: {
         supplier: true,
+        distributor: true,
         lorry: {
           include: {
             route: true
@@ -776,10 +824,14 @@ app.get('/api/users', async (_req: Request, res: Response) => {
   }
 });
 
-// Create new user (admin adds reps or admins with targets)
+// Create new user (admin adds reps, distributors, or admins with targets)
 app.post('/api/users', async (req: Request, res: Response) => {
   try {
-    const { username, password, fullName, role, phone, lorryId, supplierId, monthlyTarget, dailyTarget, targetNewClients } = req.body;
+    const { username, password, fullName, role, phone, lorryId, supplierId, distributorId, monthlyTarget, dailyTarget, targetNewClients } = req.body;
+    const scopedDistributorId =
+      distributorId ||
+      (typeof req.headers['x-distributor-id'] === 'string' ? req.headers['x-distributor-id'] : null) ||
+      null;
     if (!username || !password || !fullName) {
       return res.status(400).json({ error: 'Username, password and full name required' });
     }
@@ -791,7 +843,11 @@ app.post('/api/users', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Username already taken' });
     }
 
-    const validRole = role === 'ADMIN' ? 'ADMIN' : (role === 'SUPPLIER' ? 'SUPPLIER' : 'REP');
+    const isBranchAdmin = req.authUser?.role === 'DISTRIBUTOR';
+    // Branch admins may only add reps to their own branch.
+    const validRole = isBranchAdmin
+      ? 'REP'
+      : (role === 'ADMIN' ? 'ADMIN' : (role === 'SUPPLIER' ? 'SUPPLIER' : (role === 'DISTRIBUTOR' ? 'DISTRIBUTOR' : 'REP')));
 
     const user = await prisma.user.create({
       data: {
@@ -802,6 +858,7 @@ app.post('/api/users', async (req: Request, res: Response) => {
         phone: phone ? String(phone).trim() : null,
         lorryId: lorryId || null,
         supplierId: supplierId || null,
+        distributorId: scopedDistributorId,
         status: 'ACTIVE',
         monthlyTarget: monthlyTarget ? Number(monthlyTarget) : 0,
         dailyTarget: dailyTarget ? Number(dailyTarget) : 0,
@@ -809,6 +866,7 @@ app.post('/api/users', async (req: Request, res: Response) => {
       },
       include: {
         supplier: true,
+        distributor: true,
         lorry: {
           include: {
             route: true
@@ -833,10 +891,21 @@ app.put('/api/users/:id', async (req: Request, res: Response) => {
     const { id } = req.params;
     const { password, fullName, role, phone, lorryId, supplierId, status, monthlyTarget, dailyTarget, targetNewClients } = req.body;
 
+    const target = await prisma.user.findUnique({ where: { id } });
+    if (!target) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const isBranchAdmin = req.authUser?.role === 'DISTRIBUTOR';
+    if (isBranchAdmin && (target.distributorId !== req.authUser?.distributorId || target.role !== 'REP')) {
+      return res.status(403).json({ error: 'You can only manage reps in your own branch.' });
+    }
+
     const data: any = {};
     if (password) data.password = await hashPassword(String(password).trim());
     if (fullName) data.fullName = String(fullName).trim();
-    if (role) data.role = role === 'ADMIN' ? 'ADMIN' : (role === 'SUPPLIER' ? 'SUPPLIER' : 'REP');
+    if (role && !isBranchAdmin) {
+      data.role = role === 'ADMIN' ? 'ADMIN' : (role === 'SUPPLIER' ? 'SUPPLIER' : (role === 'DISTRIBUTOR' ? 'DISTRIBUTOR' : 'REP'));
+    }
     if (phone !== undefined) data.phone = phone ? String(phone).trim() : null;
     if (lorryId !== undefined) data.lorryId = lorryId || null;
     if (supplierId !== undefined) data.supplierId = supplierId || null;
@@ -873,6 +942,12 @@ app.delete('/api/users/:id', async (req: Request, res: Response) => {
     const user = await prisma.user.findUnique({ where: { id } });
     if (!user) {
       return res.json({ success: true, message: 'User already removed or does not exist' });
+    }
+    if (req.authUser?.role === 'DISTRIBUTOR' && (user.distributorId !== req.authUser.distributorId || user.role !== 'REP')) {
+      return res.status(403).json({ error: 'You can only manage reps in your own branch.' });
+    }
+    if (user.id === req.authUser?.id) {
+      return res.status(400).json({ error: 'You cannot delete your own account.' });
     }
 
     try {
@@ -2045,7 +2120,8 @@ app.get('/api/backup/export', async (_req: Request, res: Response) => {
     const filename = `distributor_backup_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`;
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Type', 'application/json');
-    return res.json(backupPayload);
+    // Sent without the password-stripping replacer so a restore keeps users' (hashed) passwords.
+    return res.send(JSON.stringify(backupPayload));
   } catch (err: any) {
     console.error('[Backup Export Error]', err);
     return res.status(500).json({ error: 'Failed to generate backup: ' + err.message });
@@ -2847,7 +2923,7 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
 
     await prisma.$transaction(async (tx) => {
       // Detach the kept admin from lorries/suppliers that are about to be deleted
-      await tx.user.update({ where: { id: keepAdminId }, data: { lorryId: null, supplierId: null } });
+      await tx.user.update({ where: { id: keepAdminId }, data: { lorryId: null, supplierId: null, distributorId: null } });
       await tx.billPaymentAllocation.deleteMany();
       await tx.customerPayment.deleteMany();
       await tx.customerBottleTransaction.deleteMany();
@@ -2870,6 +2946,11 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
       await tx.recipeItem.deleteMany();
       await tx.recipe.deleteMany();
       await tx.stockMovement.deleteMany();
+      await tx.stockDispatchItem.deleteMany();
+      await tx.stockDispatch.deleteMany();
+      await tx.distributorPOItem.deleteMany();
+      await tx.distributorPO.deleteMany();
+      await tx.distributorInventory.deleteMany();
       await tx.productPriceTier.deleteMany();
       await tx.product.deleteMany();
       await tx.customer.deleteMany();
@@ -2882,6 +2963,7 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
       await tx.expense.deleteMany();
       await tx.employee.deleteMany();
       await tx.user.deleteMany({ where: { id: { not: keepAdminId } } });
+      await tx.distributor.deleteMany();
       await tx.lorry.deleteMany();
       await tx.route.deleteMany();
     });
@@ -2938,6 +3020,24 @@ app.get('/api/products', async (req: Request, res: Response) => {
       },
       orderBy: { name: 'asc' }
     });
+
+    // Multi-tenant Scoping: If caller is a distributor branch, overlay branch stock
+    const distId = ((req.headers['x-distributor-id'] as string) || (req.query.distributorId as string) || '').trim();
+    if (distId) {
+      const distInvs = await prisma.distributorInventory.findMany({
+        where: { distributorId: distId }
+      });
+      const stockMap = new Map(distInvs.map(i => [i.productId, i.stockQuantity]));
+      const mapped = products.map(p => ({
+        ...p,
+        currentStock: stockMap.get(p.id) ?? 0
+      }));
+      if (lowStock === 'true') {
+        const filtered = mapped.filter(p => p.currentStock <= p.minStockAlert);
+        return res.json(filtered);
+      }
+      return res.json(mapped);
+    }
 
     if (lowStock === 'true') {
       const filtered = products.filter(p => p.currentStock <= p.minStockAlert);
@@ -3501,6 +3601,17 @@ app.get('/api/suppliers/:id', async (req: Request, res: Response) => {
 // Create supplier
 app.post('/api/suppliers', async (req: Request, res: Response) => {
   try {
+    // Lock: Wasthra Ceylon is the sole primary supplier; distributors cannot add suppliers
+    const isDistributor = Boolean(req.headers['x-distributor-id'] || req.headers['x-user-role'] === 'DISTRIBUTOR');
+    if (isDistributor) {
+      return res.status(403).json({ error: 'Distributor branches cannot register new suppliers. "Wasthra Ceylon" is the sole authorized supplier.' });
+    }
+
+    const existingCount = await prisma.supplier.count();
+    if (existingCount >= 1) {
+      return res.status(403).json({ error: 'Supplier configuration is locked to "Wasthra Ceylon". Additional suppliers cannot be registered in this edition.' });
+    }
+
     const { code, name, contactPerson, phone, email, address, city, paymentTerms } = req.body;
     if (!name || !phone) {
       return res.status(400).json({ error: 'Supplier name and contact phone are required.' });
@@ -3587,10 +3698,20 @@ app.post('/api/suppliers/:id/payments', async (req: Request, res: Response) => {
 // Delete supplier
 app.delete('/api/suppliers/:id', async (req: Request, res: Response) => {
   try {
+    const isDistributor = Boolean(req.headers['x-distributor-id'] || req.headers['x-user-role'] === 'DISTRIBUTOR');
+    if (isDistributor) {
+      return res.status(403).json({ error: 'Distributors are not permitted to delete suppliers.' });
+    }
+
     const { id } = req.params;
     const existing = await prisma.supplier.findUnique({ where: { id } });
     if (!existing) {
       return res.json({ message: 'Supplier already removed or does not exist.' });
+    }
+
+    // Wasthra Ceylon is the permanent locked supplier
+    if (existing.name.toLowerCase().includes('wasthra') || (await prisma.supplier.count()) <= 1) {
+      return res.status(403).json({ error: 'Action Forbidden: "Wasthra Ceylon" is the locked principal supplier and cannot be deleted.' });
     }
 
     const poCount = await prisma.purchaseOrder.count({ where: { supplierId: id } });
@@ -7360,6 +7481,10 @@ app.get('/api/orders', async (req: Request, res: Response) => {
   try {
     const { status, lorryId, routeId, limit, from, to, startDate, endDate } = req.query;
     const where: any = {};
+    const distId = ((req.headers['x-distributor-id'] as string) || (req.query.distributorId as string) || '').trim();
+    if (distId) {
+      where.distributorId = distId;
+    }
     if (status && typeof status === 'string' && status !== 'ALL') {
       where.status = status;
     }
@@ -7765,6 +7890,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           orderNumber,
           paperBillNumber: paperBillNumber?.trim() || null,
           customerId: customer.id,
+          distributorId: req.body.distributorId || ((req.headers['x-distributor-id'] as string) || '').trim() || null,
           lorryId: req.body.lorryId || null,
           routeId: req.body.routeId || customer.routeId || null,
           status: 'DELIVERED',
@@ -8445,15 +8571,21 @@ app.get('/api/reports/dashboard-stats', async (req: Request, res: Response) => {
     const { from, to } = req.query;
     const startDate = from ? new Date(from as string) : new Date(new Date().setHours(0, 0, 0, 0));
     const endDate = to ? new Date(to as string) : new Date(new Date().setHours(23, 59, 59, 999));
+    const distId = ((req.headers['x-distributor-id'] as string) || (req.query.distributorId as string) || '').trim();
+
+    const orderWhere: any = {
+      createdAt: {
+        gte: startDate,
+        lte: endDate
+      }
+    };
+    if (distId) {
+      orderWhere.distributorId = distId;
+    }
 
     const [periodOrders, allProducts, customerBalances, lorries, periodExpenses, customerPaymentsPeriod, reps] = await Promise.all([
       prisma.order.findMany({
-        where: {
-          createdAt: {
-            gte: startDate,
-            lte: endDate
-          }
-        },
+        where: orderWhere,
         include: {
           customer: true,
           lorry: true,
@@ -12043,6 +12175,733 @@ app.get('/api/bank/summary', async (_req: Request, res: Response) => {
     res.json({ totalBalance, accountCount: accounts.length, monthIn, monthOut, recentTransactions: recentTxns });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ========================================================
+// MULTI-TENANT 3-TIER HIERARCHY (SUPPLIER -> 8 DISTRIBUTORS -> REPS)
+// ========================================================
+
+// 1. List Distributors with 8-slot capacity metrics
+app.get('/api/distributors', async (_req: Request, res: Response) => {
+  try {
+    const distributors = await prisma.distributor.findMany({
+      include: {
+        users: {
+          select: { id: true, username: true, fullName: true, role: true, phone: true, status: true }
+        },
+        inventories: {
+          select: { stockQuantity: true }
+        },
+        _count: {
+          select: { purchaseOrders: true, dispatches: true, orders: true }
+        }
+      },
+      orderBy: { code: 'asc' }
+    });
+
+    const activeCount = distributors.filter(d => d.isActive).length;
+    const maxCapacity = 8;
+    const remainingSlots = Math.max(0, maxCapacity - activeCount);
+
+    const enriched = distributors.map(d => {
+      const totalStockUnits = d.inventories.reduce((acc, inv) => acc + (inv.stockQuantity || 0), 0);
+      const activeRepsCount = d.users.filter(u => u.role === 'REP' && u.status === 'ACTIVE').length;
+      return {
+        ...d,
+        totalStockUnits,
+        userCount: activeRepsCount,
+        pendingPOCount: d._count.purchaseOrders
+      };
+    });
+
+    return res.json({
+      distributors: enriched,
+      metrics: {
+        totalDistributors: distributors.length,
+        activeCount,
+        maxCapacity,
+        remainingSlots,
+        isCapacityFull: activeCount >= maxCapacity
+      }
+    });
+  } catch (err: any) {
+    console.error('[API Distributors] List error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 1.1 Distributor Comparative Performance Analytics
+app.get('/api/distributors/comparison', async (_req: Request, res: Response) => {
+  try {
+    const distributors = await prisma.distributor.findMany({
+      include: {
+        users: {
+          select: { id: true, role: true, status: true }
+        },
+        inventories: {
+          include: {
+            product: { select: { unitPrice: true, costPrice: true } }
+          }
+        },
+        purchaseOrders: {
+          include: {
+            items: true
+          }
+        },
+        dispatches: {
+          include: {
+            items: true
+          }
+        },
+        orders: {
+          select: {
+            id: true,
+            netTotal: true,
+            cashReceived: true,
+            status: true,
+            createdAt: true
+          }
+        },
+        customers: {
+          select: { id: true }
+        }
+      },
+      orderBy: { code: 'asc' }
+    });
+
+    // Compute metrics per branch
+    const comparison = distributors.map(dist => {
+      const validOrders = dist.orders.filter(o => o.status !== 'CANCELLED');
+      const totalSales = validOrders.reduce((sum, o) => sum + (o.netTotal || 0), 0);
+      const totalOrdersCount = validOrders.length;
+      const cashCollected = validOrders.reduce((sum, o) => sum + (o.cashReceived || 0), 0);
+
+      const totalPOValue = dist.purchaseOrders.reduce((sum, po) => sum + (po.totalAmount || 0), 0);
+      const totalPOsCount = dist.purchaseOrders.length;
+      const fulfilledPOsCount = dist.purchaseOrders.filter(po => po.status === 'RECEIVED' || po.status === 'DISPATCHED').length;
+      const fulfillmentRate = totalPOsCount > 0 ? Math.round((fulfilledPOsCount / totalPOsCount) * 100) : 100;
+
+      const totalStockUnits = dist.inventories.reduce((sum, inv) => sum + (inv.stockQuantity || 0), 0);
+      const stockValuation = dist.inventories.reduce((sum, inv) => sum + ((inv.stockQuantity || 0) * (inv.product?.unitPrice || 0)), 0);
+
+      const activeRepsCount = dist.users.filter(u => u.role === 'REP' && u.status === 'ACTIVE').length;
+      const totalCustomersCount = dist.customers.length;
+      const totalDispatchedUnits = dist.dispatches.reduce((sum, d) => sum + d.items.reduce((acc, it) => acc + (it.quantity || 0), 0), 0);
+
+      return {
+        id: dist.id,
+        code: dist.code,
+        name: dist.name,
+        contactPerson: dist.contactPerson,
+        phone: dist.phone,
+        email: dist.email,
+        city: dist.city,
+        address: dist.address,
+        isActive: dist.isActive,
+        totalSales,
+        totalOrdersCount,
+        cashCollected,
+        totalPOValue,
+        totalPOsCount,
+        fulfilledPOsCount,
+        fulfillmentRate,
+        totalStockUnits,
+        stockValuation,
+        activeRepsCount,
+        totalCustomersCount,
+        totalDispatchedUnits,
+        overallScore: (totalSales * 1.5) + totalPOValue + (totalStockUnits * 10)
+      };
+    });
+
+    // Sort by overallScore descending to assign rank
+    const sorted = [...comparison].sort((a, b) => b.overallScore - a.overallScore);
+    const ranked = sorted.map((d, index) => {
+      let badge = 'On Track';
+      if (index === 0 && d.overallScore > 0) badge = 'Top Performer';
+      else if (d.fulfillmentRate === 100 && d.totalPOsCount > 0) badge = '100% Fulfilled';
+      else if (d.totalStockUnits > 30) badge = 'High Inventory';
+      else if (!d.isActive) badge = 'Paused';
+
+      return {
+        ...d,
+        rank: index + 1,
+        performanceBadge: badge
+      };
+    });
+
+    // Summary totals across entire network
+    const networkSummary = {
+      totalDistributors: distributors.length,
+      activeDistributors: distributors.filter(d => d.isActive).length,
+      networkTotalSales: ranked.reduce((sum, d) => sum + d.totalSales, 0),
+      networkTotalPOValue: ranked.reduce((sum, d) => sum + d.totalPOValue, 0),
+      networkTotalStockUnits: ranked.reduce((sum, d) => sum + d.totalStockUnits, 0),
+      networkTotalStockValuation: ranked.reduce((sum, d) => sum + d.stockValuation, 0),
+      topPerformer: ranked[0] || null
+    };
+
+    return res.json({
+      distributors: ranked,
+      summary: networkSummary
+    });
+  } catch (err: any) {
+    console.error('[API Distributors Comparison] Error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Create Distributor (Enforces strict max 8 limit)
+app.post('/api/distributors', async (req: Request, res: Response) => {
+  try {
+    const { name, contactPerson, phone, email, address, city, adminUsername, adminPassword } = req.body;
+    if (!name || !phone) {
+      return res.status(400).json({ error: 'Distributor branch name and phone number are required' });
+    }
+
+    // Capacity constraint: Maximum 8 active distributors
+    const activeCount = await prisma.distributor.count({ where: { isActive: true } });
+    if (activeCount >= 8) {
+      return res.status(400).json({
+        error: 'Capacity Limit Exceeded: Maximum 8 active distributors allowed under this enterprise license.'
+      });
+    }
+
+    // Auto-generate code DIST-01 to DIST-08
+    const existing = await prisma.distributor.findMany({ select: { code: true } });
+    const existingCodes = new Set(existing.map(e => e.code));
+    let nextCode = 'DIST-01';
+    for (let i = 1; i <= 8; i++) {
+      const codeCandidate = `DIST-0${i}`;
+      if (!existingCodes.has(codeCandidate)) {
+        nextCode = codeCandidate;
+        break;
+      }
+    }
+
+    const distributor = await prisma.distributor.create({
+      data: {
+        code: nextCode,
+        name: String(name).trim(),
+        contactPerson: contactPerson ? String(contactPerson).trim() : null,
+        phone: String(phone).trim(),
+        email: email ? String(email).trim() : null,
+        address: address ? String(address).trim() : null,
+        city: city ? String(city).trim() : 'Colombo',
+        isActive: true
+      }
+    });
+
+    // Optionally create branch administrator user
+    let createdAdminUser = null;
+    if (adminUsername && adminPassword) {
+      const existingUser = await prisma.user.findUnique({
+        where: { username: String(adminUsername).trim() }
+      });
+      if (!existingUser) {
+        createdAdminUser = await prisma.user.create({
+          data: {
+            username: String(adminUsername).trim(),
+            password: await hashPassword(String(adminPassword).trim()),
+            fullName: `${distributor.name} Admin`,
+            role: 'DISTRIBUTOR',
+            phone: distributor.phone,
+            distributorId: distributor.id,
+            status: 'ACTIVE'
+          }
+        });
+      }
+    }
+
+    // Auto-seed inventory ledger rows for all existing products with 0 stock
+    const allProducts = await prisma.product.findMany({ select: { id: true } });
+    if (allProducts.length > 0) {
+      await prisma.distributorInventory.createMany({
+        data: allProducts.map(p => ({
+          distributorId: distributor.id,
+          productId: p.id,
+          stockQuantity: 0,
+          minStockAlert: 10
+        }))
+      });
+    }
+
+    return res.status(201).json({
+      distributor,
+      adminUser: createdAdminUser
+    });
+  } catch (err: any) {
+    console.error('[API Distributors] Create error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Update Distributor
+app.put('/api/distributors/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name, contactPerson, phone, email, address, city, isActive, adminUsername, adminPassword } = req.body;
+
+    // If attempting to activate, ensure we don't exceed 8
+    if (isActive === true) {
+      const current = await prisma.distributor.findUnique({ where: { id } });
+      if (current && !current.isActive) {
+        const activeCount = await prisma.distributor.count({ where: { isActive: true } });
+        if (activeCount >= 8) {
+          return res.status(400).json({
+            error: 'Cannot activate: Maximum 8 active distributors allowed.'
+          });
+        }
+      }
+    }
+
+    const cleanUsername = adminUsername !== undefined ? String(adminUsername).trim() : undefined;
+    const cleanPassword = adminPassword !== undefined ? String(adminPassword).trim() : undefined;
+
+    // Find primary branch admin user if credentials are being updated
+    const existingBranchUser = await prisma.user.findFirst({
+      where: { distributorId: id, role: 'DISTRIBUTOR' },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    if (cleanUsername) {
+      const conflictUser = await prisma.user.findUnique({ where: { username: cleanUsername } });
+      if (conflictUser && conflictUser.id !== existingBranchUser?.id) {
+        return res.status(400).json({
+          error: `Username "${cleanUsername}" is already in use by another account.`
+        });
+      }
+    }
+
+    const updated = await prisma.distributor.update({
+      where: { id },
+      data: {
+        ...(name !== undefined && { name: String(name).trim() }),
+        ...(contactPerson !== undefined && { contactPerson: contactPerson ? String(contactPerson).trim() : null }),
+        ...(phone !== undefined && { phone: String(phone).trim() }),
+        ...(email !== undefined && { email: email ? String(email).trim() : null }),
+        ...(address !== undefined && { address: address ? String(address).trim() : null }),
+        ...(city !== undefined && { city: String(city).trim() }),
+        ...(isActive !== undefined && { isActive: Boolean(isActive) })
+      }
+    });
+
+    // Update or create branch login user
+    if (existingBranchUser) {
+      if (cleanUsername || cleanPassword) {
+        await prisma.user.update({
+          where: { id: existingBranchUser.id },
+          data: {
+            ...(cleanUsername ? { username: cleanUsername } : {}),
+            ...(cleanPassword ? { password: await hashPassword(cleanPassword) } : {}),
+            ...(phone !== undefined ? { phone: String(phone).trim() } : {})
+          }
+        });
+      }
+    } else if (cleanUsername && cleanPassword) {
+      await prisma.user.create({
+        data: {
+          username: cleanUsername,
+          password: await hashPassword(cleanPassword),
+          fullName: `${updated.name} Admin`,
+          role: 'DISTRIBUTOR',
+          phone: updated.phone,
+          distributorId: updated.id,
+          status: 'ACTIVE'
+        }
+      });
+    }
+
+    return res.json(updated);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Branch Inventory (Isolated per distributor)
+app.get('/api/distributor/inventory', async (req: Request, res: Response) => {
+  try {
+    const distributorId = ((req.query.distributorId as string) || (req.headers['x-distributor-id'] as string) || '').trim();
+    const { search } = req.query;
+    if (!distributorId) {
+      return res.status(400).json({ error: 'distributorId query parameter or x-distributor-id header is required' });
+    }
+
+    const products = await prisma.product.findMany({
+      where: {
+        isRawMaterial: false,
+        ...(search && typeof search === 'string' && {
+          OR: [
+            { name: { contains: search } },
+            { sku: { contains: search } },
+            { category: { contains: search } }
+          ]
+        })
+      },
+      include: {
+        distributorInventories: {
+          where: { distributorId }
+        }
+      },
+      orderBy: { name: 'asc' }
+    });
+
+    let totalUnits = 0;
+    let totalValuation = 0;
+    let lowStockCount = 0;
+
+    const inventoryList = products.map(prod => {
+      const invRecord = prod.distributorInventories[0];
+      const stockQuantity = invRecord ? invRecord.stockQuantity : 0;
+      const minStockAlert = invRecord ? invRecord.minStockAlert : 10;
+      const isLowStock = stockQuantity <= minStockAlert;
+
+      totalUnits += stockQuantity;
+      totalValuation += stockQuantity * (prod.costPrice || 0);
+      if (isLowStock) lowStockCount++;
+
+      return {
+        id: invRecord ? invRecord.id : `virtual-${prod.id}`,
+        distributorId,
+        productId: prod.id,
+        sku: prod.sku,
+        name: prod.name,
+        category: prod.category,
+        unit: prod.unit,
+        unitPrice: prod.unitPrice,
+        costPrice: prod.costPrice,
+        stockQuantity,
+        minStockAlert,
+        isLowStock,
+        updatedAt: invRecord?.updatedAt || prod.updatedAt
+      };
+    });
+
+    return res.json({
+      items: inventoryList,
+      summary: {
+        totalSkus: inventoryList.length,
+        totalUnits,
+        totalValuation,
+        lowStockCount
+      }
+    });
+  } catch (err: any) {
+    console.error('[API Distributor Inventory] Error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Create Purchase Order (Distributor -> Supplier)
+app.post('/api/distributor/pos', async (req: Request, res: Response) => {
+  try {
+    const { distributorId, notes, items } = req.body;
+    if (!distributorId || !items || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'distributorId and at least one order item are required' });
+    }
+
+    // Verify distributor exists and is active
+    const dist = await prisma.distributor.findUnique({ where: { id: distributorId } });
+    if (!dist || !dist.isActive) {
+      return res.status(400).json({ error: 'Distributor branch not found or inactive' });
+    }
+
+    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const poNumber = `DPO-${dist.code}-${dateStr}-${randomSuffix}`;
+
+    let totalAmount = 0;
+    const poItemsData = items.map((it: any) => {
+      const qty = Math.max(1, Number(it.quantity) || 1);
+      const price = Number(it.unitPrice) || 0;
+      const total = qty * price;
+      totalAmount += total;
+      return {
+        productId: it.productId,
+        quantity: qty,
+        unitPrice: price,
+        totalPrice: total
+      };
+    });
+
+    const po = await prisma.distributorPO.create({
+      data: {
+        poNumber,
+        distributorId,
+        status: 'SUBMITTED',
+        totalAmount,
+        notes: notes ? String(notes).trim() : null,
+        items: {
+          create: poItemsData
+        }
+      },
+      include: {
+        distributor: true,
+        items: {
+          include: { product: true }
+        }
+      }
+    });
+
+    return res.status(201).json(po);
+  } catch (err: any) {
+    console.error('[API Distributor PO] Create error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. List Purchase Orders (Scoped for distributor or global for supplier)
+app.get('/api/distributor/pos', async (req: Request, res: Response) => {
+  try {
+    const { distributorId, status } = req.query;
+    const where: any = {};
+    if (distributorId && typeof distributorId === 'string') {
+      where.distributorId = distributorId;
+    }
+    if (status && typeof status === 'string') {
+      where.status = status;
+    }
+
+    const pos = await prisma.distributorPO.findMany({
+      where,
+      include: {
+        distributor: {
+          select: { id: true, code: true, name: true, phone: true, city: true }
+        },
+        items: {
+          include: {
+            product: {
+              select: { id: true, sku: true, name: true, unit: true, unitPrice: true, costPrice: true, currentStock: true }
+            }
+          }
+        },
+        dispatches: {
+          include: {
+            items: true
+          }
+        }
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    return res.json(pos);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 7. Update PO Status (Approve / Reject)
+app.put('/api/distributor/pos/:id/status', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+    if (!status) return res.status(400).json({ error: 'Status is required' });
+
+    const po = await prisma.distributorPO.update({
+      where: { id },
+      data: { status: String(status) }
+    });
+
+    return res.json(po);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 8. Supplier Dispatches Stock Against PO (Fulfillment)
+app.post('/api/supplier/pos/:id/dispatch', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { notes, items, dispatchedById } = req.body;
+
+    const po = await prisma.distributorPO.findUnique({
+      where: { id },
+      include: {
+        distributor: true,
+        items: { include: { product: true } }
+      }
+    });
+
+    if (!po) {
+      return res.status(404).json({ error: 'Purchase Order not found' });
+    }
+
+    const dispatchItemsToProcess = (items && Array.isArray(items) && items.length > 0)
+      ? items
+      : po.items.map(it => ({ productId: it.productId, quantity: it.quantity }));
+
+    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const dispatchNumber = `DSP-${po.distributor.code}-${dateStr}-${randomSuffix}`;
+
+    // Transactional creation of dispatch & deduction from central warehouse stock
+    const dispatch = await prisma.$transaction(async (tx) => {
+      // 1. Create StockDispatch
+      const newDispatch = await tx.stockDispatch.create({
+        data: {
+          dispatchNumber,
+          poId: po.id,
+          distributorId: po.distributorId,
+          dispatchedById: dispatchedById || null,
+          status: 'PENDING',
+          notes: notes ? String(notes).trim() : `Dispatched against ${po.poNumber}`,
+          items: {
+            create: dispatchItemsToProcess.map((it: any) => ({
+              productId: it.productId,
+              quantity: Math.max(1, Number(it.quantity) || 1)
+            }))
+          }
+        },
+        include: {
+          items: { include: { product: true } },
+          distributor: true
+        }
+      });
+
+      // 2. Mark PO as DISPATCHED
+      await tx.distributorPO.update({
+        where: { id: po.id },
+        data: { status: 'DISPATCHED' }
+      });
+
+      // 3. Deduct from main warehouse product currentStock
+      for (const item of dispatchItemsToProcess) {
+        await tx.product.update({
+          where: { id: item.productId },
+          data: {
+            currentStock: { decrement: Number(item.quantity) || 0 }
+          }
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            productId: item.productId,
+            type: 'DISPATCH_TO_DISTRIBUTOR',
+            quantity: -Math.abs(Number(item.quantity) || 0),
+            referenceId: newDispatch.dispatchNumber,
+            notes: `Dispatched to ${po.distributor.name} (${po.distributor.code})`
+          }
+        });
+      }
+
+      return newDispatch;
+    });
+
+    return res.status(201).json(dispatch);
+  } catch (err: any) {
+    console.error('[API Supplier Dispatch] Error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 9. List Stock Dispatches
+app.get('/api/distributor/dispatches', async (req: Request, res: Response) => {
+  try {
+    const { distributorId, status } = req.query;
+    const where: any = {};
+    if (distributorId && typeof distributorId === 'string') {
+      where.distributorId = distributorId;
+    }
+    if (status && typeof status === 'string') {
+      where.status = status;
+    }
+
+    const dispatches = await prisma.stockDispatch.findMany({
+      where,
+      include: {
+        distributor: {
+          select: { id: true, code: true, name: true, city: true, phone: true }
+        },
+        po: {
+          select: { id: true, poNumber: true, totalAmount: true, createdAt: true }
+        },
+        items: {
+          include: {
+            product: {
+              select: { id: true, sku: true, name: true, unit: true, unitPrice: true }
+            }
+          }
+        }
+      },
+      orderBy: { dispatchedAt: 'desc' }
+    });
+
+    return res.json(dispatches);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 10. Confirm Receipt & Stock-In (Atomic Transaction)
+app.post('/api/distributor/dispatches/:id/receive', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    const dispatch = await prisma.stockDispatch.findUnique({
+      where: { id },
+      include: { items: true, distributor: true }
+    });
+
+    if (!dispatch) {
+      return res.status(404).json({ error: 'Stock dispatch record not found' });
+    }
+
+    if (dispatch.status === 'RECEIVED') {
+      return res.status(400).json({ error: 'This shipment has already been received into inventory' });
+    }
+
+    // Atomic transaction: updates dispatch status, linked PO status, and increments DistributorInventory
+    const result = await prisma.$transaction(async (tx) => {
+      // 1. Mark dispatch as RECEIVED
+      const updatedDispatch = await tx.stockDispatch.update({
+        where: { id },
+        data: {
+          status: 'RECEIVED',
+          receivedAt: new Date()
+        }
+      });
+
+      // 2. Increment stock in DistributorInventory
+      for (const item of dispatch.items) {
+        await tx.distributorInventory.upsert({
+          where: {
+            distributorId_productId: {
+              distributorId: dispatch.distributorId,
+              productId: item.productId
+            }
+          },
+          update: {
+            stockQuantity: { increment: item.quantity }
+          },
+          create: {
+            distributorId: dispatch.distributorId,
+            productId: item.productId,
+            stockQuantity: item.quantity,
+            minStockAlert: 10
+          }
+        });
+      }
+
+      // 3. Mark linked PO as RECEIVED if applicable
+      if (dispatch.poId) {
+        await tx.distributorPO.update({
+          where: { id: dispatch.poId },
+          data: { status: 'RECEIVED' }
+        });
+      }
+
+      return updatedDispatch;
+    });
+
+    return res.json({
+      success: true,
+      message: `Stock successfully received and credited to ${dispatch.distributor.name}`,
+      dispatch: result
+    });
+  } catch (err: any) {
+    console.error('[API Dispatch Receive] Error:', err);
+    return res.status(500).json({ error: err.message });
   }
 });
 
