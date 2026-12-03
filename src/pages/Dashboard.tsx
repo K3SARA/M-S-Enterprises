@@ -234,10 +234,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                   <span
                     className={`px-2.5 py-1 rounded-lg text-xs font-bold uppercase shrink-0 ${isSettled
-                        ? 'bg-slate-100 text-slate-600'
-                        : isActive
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
-                          : 'bg-amber-50 text-amber-700 border border-amber-200/60'
+                      ? 'bg-slate-100 text-slate-600'
+                      : isActive
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
+                        : 'bg-amber-50 text-amber-700 border border-amber-200/60'
                       }`}
                   >
                     {lorry.status.replace(/_/g, ' ')}
@@ -308,9 +308,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-slate-900 text-sm">{rep.fullName}</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          rep.status === 'ACTIVE' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60' : 'bg-slate-100 text-slate-500'
-                        }`}>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${rep.status === 'ACTIVE' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60' : 'bg-slate-100 text-slate-500'
+                          }`}>
                           {rep.status}
                         </span>
                       </div>
@@ -320,9 +319,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         <span className="truncate max-w-[140px]">{rep.routeName || 'General Route'}</span>
                       </div>
                     </div>
-                    <span className={`font-mono text-xs font-bold px-2 py-1 rounded-lg ${
-                      isMet ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60' : 'bg-blue-50 text-blue-700 border border-blue-200/60'
-                    }`}>
+                    <span className={`font-mono text-xs font-bold px-2 py-1 rounded-lg ${isMet ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60' : 'bg-blue-50 text-blue-700 border border-blue-200/60'
+                      }`}>
                       {rep.dailyAchievementPercentage}%
                     </span>
                   </div>
@@ -519,52 +517,52 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       timeZone: 'Asia/Colombo'
                     });
                     return (
-                    <tr key={order.id} className="hover:bg-slate-50/60 transition-colors">
-                      <td className="px-6 py-4 font-mono font-bold text-slate-900 text-xs whitespace-nowrap">
-                        {order.orderNumber}
-                      </td>
-                      <td className="px-5 py-4 font-mono font-semibold text-blue-600 text-xs whitespace-nowrap">
-                        {order.paperBillNumber || '—'}
-                      </td>
-                      <td className="px-5 py-4 whitespace-nowrap">
-                        <span className="text-xs font-semibold text-slate-800 block">{dateLabel}</span>
-                        <span className="text-[11px] font-mono text-slate-400 block">{timeLabel}</span>
-                      </td>
-                      <td className="px-5 py-4 text-xs whitespace-nowrap">
-                        {order.lorry ? (
-                          <div>
-                            <span className="font-bold text-slate-800 block">{order.lorry.vehicleNumber}</span>
-                            <span className="text-slate-400">{order.lorry.driverName}</span>
-                          </div>
-                        ) : (
-                          <span className="text-slate-400">Warehouse Counter</span>
-                        )}
-                      </td>
-                      <td className="px-5 py-4">
-                        <p className="font-semibold text-slate-900 text-xs whitespace-nowrap">{order.customer.name}</p>
-                        <p className="text-[11px] text-slate-400 whitespace-nowrap">{order.customer.city}</p>
-                      </td>
-                      <td className="px-5 py-4 font-bold text-slate-900 font-mono text-xs text-right whitespace-nowrap">
-                        {formatMoney(order.netTotal)}
-                      </td>
-                      <td className="px-5 py-4 whitespace-nowrap">
-                        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap ${order.paymentStatus === 'PAID'
+                      <tr key={order.id} className="hover:bg-slate-50/60 transition-colors">
+                        <td className="px-6 py-4 font-mono font-bold text-slate-900 text-xs whitespace-nowrap">
+                          {order.orderNumber}
+                        </td>
+                        <td className="px-5 py-4 font-mono font-semibold text-blue-600 text-xs whitespace-nowrap">
+                          {order.paperBillNumber || '—'}
+                        </td>
+                        <td className="px-5 py-4 whitespace-nowrap">
+                          <span className="text-xs font-semibold text-slate-800 block">{dateLabel}</span>
+                          <span className="text-[11px] font-mono text-slate-400 block">{timeLabel}</span>
+                        </td>
+                        <td className="px-5 py-4 text-xs whitespace-nowrap">
+                          {order.lorry ? (
+                            <div>
+                              <span className="font-bold text-slate-800 block">{order.lorry.vehicleNumber}</span>
+                              <span className="text-slate-400">{order.lorry.driverName}</span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400">Warehouse Counter</span>
+                          )}
+                        </td>
+                        <td className="px-5 py-4">
+                          <p className="font-semibold text-slate-900 text-xs whitespace-nowrap">{order.customer.name}</p>
+                          <p className="text-[11px] text-slate-400 whitespace-nowrap">{order.customer.city}</p>
+                        </td>
+                        <td className="px-5 py-4 font-bold text-slate-900 font-mono text-xs text-right whitespace-nowrap">
+                          {formatMoney(order.netTotal)}
+                        </td>
+                        <td className="px-5 py-4 whitespace-nowrap">
+                          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-[11px] font-semibold whitespace-nowrap ${order.paymentStatus === 'PAID'
                             ? 'bg-emerald-50 text-emerald-700'
                             : 'bg-amber-50 text-amber-700'
-                          }`}>
-                          {order.paymentMethod} • {order.paymentStatus}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4 text-right whitespace-nowrap">
-                        <button
-                          onClick={() => onViewInvoice(order)}
-                          className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                          title="View & Print Bill Receipt"
-                        >
-                          <Printer className="w-3.5 h-3.5" /> View Bill
-                        </button>
-                      </td>
-                    </tr>
+                            }`}>
+                            {order.paymentMethod} • {order.paymentStatus}
+                          </span>
+                        </td>
+                        <td className="px-6 py-4 text-right whitespace-nowrap">
+                          <button
+                            onClick={() => onViewInvoice(order)}
+                            className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                            title="View & Print Bill Receipt"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> View Bill
+                          </button>
+                        </td>
+                      </tr>
                     );
                   })
                 )}
