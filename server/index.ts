@@ -1,9 +1,31 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import * as path from 'path';
 import * as fs from 'fs';
 import { prisma } from './prisma';
+import {
+  hashPassword,
+  verifyPassword,
+  isPasswordHashed,
+  preparePasswordForStorage,
+  signToken,
+  verifyToken,
+  passwordFingerprint,
+  loginLockedFor,
+  recordLoginFailure,
+  clearLoginFailures,
+  stripPasswords
+} from './auth';
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      authUser?: { id: string; role: string; username: string; fullName: string };
+    }
+  }
+}
 
 const app = express();
 const PORT = process.env.PORT || 4812;
@@ -15,13 +37,81 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Request logging in dev
 app.use((req, _res, next) => {
-  console.log(`[API] ${req.method} ${req.url}`);
+  // Path only: query strings can carry the live-sync token
+  console.log(`[API] ${req.method} ${req.path}`);
   next();
 });
 
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// ============================================================================
+// SECURITY: strip password fields from every API response, require a valid
+// login token on every API route, and restrict admin-only areas.
+// ============================================================================
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  // The backup file must keep password hashes so a restore can log users back in
+  if (req.path === '/backup/export') return next();
+  const originalJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    stripPasswords(body);
+    return originalJson(body);
+  }) as any;
+  next();
+});
+
+// Reachable without logging in
+const PUBLIC_API_PATHS = new Set([
+  '/health',
+  '/auth/login',
+  '/auth/setup-status',
+  '/auth/setup',
+  '/events/version'
+]);
+
+function isAdminOnlyRoute(method: string, p: string): boolean {
+  const under = (base: string) => p === base || p.startsWith(`${base}/`);
+  if (under('/users') || under('/backup') || under('/database')) return true;
+  if (under('/settings') && method !== 'GET') return true;
+  return false;
+}
+
+app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method === 'OPTIONS' || PUBLIC_API_PATHS.has(req.path)) return next();
+
+  const header = String(req.headers.authorization || '');
+  let token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  // EventSource cannot send headers, so the live-sync stream passes the token in the URL
+  if (!token && req.path === '/events/stream' && typeof req.query.token === 'string') {
+    token = req.query.token;
+  }
+
+  const payload = verifyToken(token);
+  if (!payload) {
+    return res.status(401).json({ error: 'Your session has expired. Please log in again.', code: 'AUTH_REQUIRED' });
+  }
+
+  try {
+    const user = await prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: { id: true, role: true, status: true, username: true, fullName: true, password: true }
+    });
+    // Rejects deleted or deactivated users, and tokens issued before a password change
+    if (!user || user.status !== 'ACTIVE' || passwordFingerprint(user.password) !== payload.pwf) {
+      return res.status(401).json({ error: 'Your session has expired. Please log in again.', code: 'AUTH_REQUIRED' });
+    }
+
+    req.authUser = { id: user.id, role: user.role, username: user.username, fullName: user.fullName };
+
+    if (isAdminOnlyRoute(req.method, req.path) && user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Only an administrator can do this.', code: 'FORBIDDEN' });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ============================================================================
@@ -117,7 +207,9 @@ app.use('/api', (req, res, next) => {
 });
 
 // System Settings Helper & Defaults
-const SETTINGS_FILE = path.join(__dirname, '../settings.json');
+// The desktop app passes SETTINGS_FILE pointing into its user-data folder, because the
+// packaged app directory (app.asar) is read-only and writes there would be lost.
+const SETTINGS_FILE = process.env.SETTINGS_FILE || path.join(__dirname, '../settings.json');
 
 const defaultSettings = {
   companyName: 'M&S Enterprises',
@@ -297,33 +389,63 @@ async function verifyAdminCreditPasscode(passcode: string | undefined): Promise<
     return { authorized: true, authorizedBy: 'MASTER_PIN', name: 'Master PIN Override' };
   }
 
-  const adminUser = await prisma.user.findFirst({
-    where: {
-      role: 'ADMIN',
-      status: 'ACTIVE',
-      password: clean
-    }
+  // Passwords are hashed, so compare against each active admin
+  const admins = await prisma.user.findMany({
+    where: { role: 'ADMIN', status: 'ACTIVE' },
+    select: { fullName: true, username: true, password: true }
   });
-
-  if (adminUser) {
-    return { authorized: true, authorizedBy: 'ADMIN_USER', name: adminUser.fullName || adminUser.username };
+  for (const adminUser of admins) {
+    if (await verifyPassword(clean, adminUser.password)) {
+      return { authorized: true, authorizedBy: 'ADMIN_USER', name: adminUser.fullName || adminUser.username };
+    }
   }
 
   return { authorized: false };
 }
 
 // Auto-generate unique Employee sequence numbers (EMP-001, EMP-002...)
-async function generateNextEmployeeNumber(): Promise<string> {
-  const allEmployees = await prisma.employee.findMany({ select: { employeeNumber: true } });
-  let maxNum = 0;
-  for (const emp of allEmployees) {
-    const match = emp.employeeNumber.match(/(\d+)$/);
+// Business calendar date (YYYYMMDD) in Sri Lanka time, so document numbers roll over
+// at local midnight regardless of the server's own time zone (Railway runs in UTC).
+const BUSINESS_TIME_ZONE = 'Asia/Colombo';
+function businessDateStr(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  })
+    .format(date)
+    .replace(/-/g, '');
+}
+
+// Next document number for a prefix, e.g. ("ORD-20261203-", 4) -> "ORD-20261203-0007".
+// Uses the highest existing sequence (not a row count), so deleted or cancelled records
+// and records made on other devices can never cause a duplicate number.
+// Pass the transaction client when called inside prisma.$transaction.
+async function nextSequenceNumber(
+  client: any,
+  model: string,
+  field: string,
+  prefix: string,
+  width: number
+): Promise<string> {
+  const rows: any[] = await client[model].findMany({
+    where: { [field]: { startsWith: prefix } },
+    select: { [field]: true }
+  });
+  let maxSeq = 0;
+  for (const row of rows) {
+    const match = String(row[field]).slice(prefix.length).match(/^(\d+)$/);
     if (match) {
-      const num = parseInt(match[1], 10);
-      if (num > maxNum) maxNum = num;
+      const seq = parseInt(match[1], 10);
+      if (seq > maxSeq) maxSeq = seq;
     }
   }
-  return `EMP-${(maxNum + 1).toString().padStart(3, '0')}`;
+  return `${prefix}${String(maxSeq + 1).padStart(width, '0')}`;
+}
+
+async function generateNextEmployeeNumber(): Promise<string> {
+  return nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'EMP-', 3);
 }
 
 // Auto-detect and sync sales reps and lorry drivers from fleet into staff directory
@@ -465,6 +587,63 @@ async function syncFleetAndRepsToEmployees() {
 // 0. AUTHENTICATION & USER MANAGEMENT (ADMIN & ROUTE REPS)
 // ========================================================
 
+// First-run setup: is there anyone to log in as yet?
+app.get('/api/auth/setup-status', async (_req: Request, res: Response) => {
+  try {
+    const userCount = await prisma.user.count();
+    return res.json({ needsSetup: userCount === 0 });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// First-run setup: create the first administrator. Only works while there are no users at all,
+// so it can never be used to add an account to a system that is already set up.
+app.post('/api/auth/setup', async (req: Request, res: Response) => {
+  try {
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '').trim();
+    const fullName = String(req.body?.fullName || '').trim();
+
+    if (!username || !fullName) {
+      return res.status(400).json({ error: 'Full name and username are required.' });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    }
+
+    const hashed = await hashPassword(password);
+    const created = await prisma.$transaction(async (tx) => {
+      if ((await tx.user.count()) > 0) return null;
+      return tx.user.create({
+        data: { username, password: hashed, fullName, role: 'ADMIN', status: 'ACTIVE' }
+      });
+    });
+
+    if (!created) {
+      return res.status(409).json({ error: 'Setup is already complete. Please log in.' });
+    }
+
+    console.log(`[System Init] Administrator account "${username}" created.`);
+    return res.status(201).json({
+      token: signToken(created),
+      user: {
+        id: created.id,
+        username: created.username,
+        fullName: created.fullName,
+        role: created.role,
+        phone: created.phone,
+        lorryId: null,
+        supplierId: null,
+        supplier: null,
+        lorry: null
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // Login endpoint (separates Admin vs Rep by role)
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
@@ -476,7 +655,15 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     const cleanUsername = String(username).trim();
     const cleanPassword = String(password).trim();
 
-    const user = await prisma.user.findFirst({
+    const limitKey = `${req.ip || 'unknown'}|${cleanUsername.toLowerCase()}`;
+    const lockedMinutes = loginLockedFor(limitKey);
+    if (lockedMinutes > 0) {
+      return res.status(429).json({
+        error: `Too many failed attempts. Try again in ${lockedMinutes} minute${lockedMinutes === 1 ? '' : 's'}.`
+      });
+    }
+
+    let user = await prisma.user.findFirst({
       where: {
         username: { equals: cleanUsername },
         status: 'ACTIVE'
@@ -491,11 +678,21 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       }
     });
 
-    if (!user || user.password !== cleanPassword) {
+    if (!user || !(await verifyPassword(cleanPassword, user.password))) {
+      recordLoginFailure(limitKey);
       return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    clearLoginFailures(limitKey);
+
+    // Upgrade a legacy plain-text password to a hash on first successful login
+    if (!isPasswordHashed(user.password)) {
+      const hashed = await hashPassword(cleanPassword);
+      await prisma.user.update({ where: { id: user.id }, data: { password: hashed } });
+      user = { ...user, password: hashed };
     }
 
     return res.json({
+      token: signToken(user),
       user: {
         id: user.id,
         username: user.username,
@@ -599,7 +796,7 @@ app.post('/api/users', async (req: Request, res: Response) => {
     const user = await prisma.user.create({
       data: {
         username: String(username).trim(),
-        password: String(password).trim(),
+        password: await hashPassword(String(password).trim()),
         fullName: String(fullName).trim(),
         role: validRole,
         phone: phone ? String(phone).trim() : null,
@@ -637,7 +834,7 @@ app.put('/api/users/:id', async (req: Request, res: Response) => {
     const { password, fullName, role, phone, lorryId, supplierId, status, monthlyTarget, dailyTarget, targetNewClients } = req.body;
 
     const data: any = {};
-    if (password) data.password = String(password).trim();
+    if (password) data.password = await hashPassword(String(password).trim());
     if (fullName) data.fullName = String(fullName).trim();
     if (role) data.role = role === 'ADMIN' ? 'ADMIN' : (role === 'SUPPLIER' ? 'SUPPLIER' : 'REP');
     if (phone !== undefined) data.phone = phone ? String(phone).trim() : null;
@@ -972,7 +1169,7 @@ app.post('/api/supplier-portal/dispatch', async (req: Request, res: Response) =>
       };
     });
 
-    const orderNumber = `SUP-DISP-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const orderNumber = `SUP-DISP-${businessDateStr()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
     const newPO = await prisma.purchaseOrder.create({
       data: {
@@ -1228,8 +1425,7 @@ async function getOrLinkRepEmployee(userId?: string, lorryId?: string) {
       }
     }
 
-    const count = await prisma.employee.count();
-    const empNum = `EMP-${String(count + 1).padStart(3, '0')}`;
+    const empNum = await nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'EMP-', 3);
 
     employee = await prisma.employee.create({
       data: {
@@ -1297,8 +1493,7 @@ async function getOrLinkDriverEmployee(lorryId?: string): Promise<any> {
 
   // 4. Auto-create Driver Employee if still none exists
   if (!driverEmployee) {
-    const count = await prisma.employee.count();
-    const empNum = `DRV-${String(count + 1).padStart(3, '0')}`;
+    const empNum = await nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'DRV-', 3);
     driverEmployee = await prisma.employee.create({
       data: {
         employeeNumber: empNum,
@@ -1929,7 +2124,7 @@ app.post('/api/backup/import', async (req: Request, res: Response) => {
       await prisma.user.upsert({
         where: { username: u.username },
         update: {
-          password: u.password,
+          password: await preparePasswordForStorage(String(u.password)),
           fullName: u.fullName,
           role: u.role || 'REP',
           phone: u.phone || null,
@@ -1942,7 +2137,7 @@ app.post('/api/backup/import', async (req: Request, res: Response) => {
         create: {
           id: u.id,
           username: u.username,
-          password: u.password,
+          password: await preparePasswordForStorage(String(u.password)),
           fullName: u.fullName,
           role: u.role || 'REP',
           phone: u.phone || null,
@@ -2643,8 +2838,16 @@ app.post('/api/backup/import', async (req: Request, res: Response) => {
 app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
   try {
     const resetSettings = Boolean(req.body?.resetSettings);
+    // Keep the admin who is doing the reset, so they can log straight back in
+    // (no default password is ever recreated).
+    const keepAdminId = req.authUser?.id;
+    if (!keepAdminId) {
+      return res.status(401).json({ error: 'Please log in again.', code: 'AUTH_REQUIRED' });
+    }
 
     await prisma.$transaction(async (tx) => {
+      // Detach the kept admin from lorries/suppliers that are about to be deleted
+      await tx.user.update({ where: { id: keepAdminId }, data: { lorryId: null, supplierId: null } });
       await tx.billPaymentAllocation.deleteMany();
       await tx.customerPayment.deleteMany();
       await tx.customerBottleTransaction.deleteMany();
@@ -2678,18 +2881,9 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
       await tx.attendance.deleteMany();
       await tx.expense.deleteMany();
       await tx.employee.deleteMany();
-      await tx.user.deleteMany();
+      await tx.user.deleteMany({ where: { id: { not: keepAdminId } } });
       await tx.lorry.deleteMany();
       await tx.route.deleteMany();
-
-      await tx.user.create({
-        data: {
-          username: 'admin',
-          password: 'admin123',
-          fullName: 'Administrator',
-          role: 'ADMIN'
-        }
-      });
     });
 
     if (resetSettings) {
@@ -2699,8 +2893,8 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
     return res.json({
       success: true,
       message: resetSettings
-        ? 'All data and system settings wiped. App reset to factory defaults (Admin: admin / admin123).'
-        : 'All database records purged successfully. App is now clean (Admin: admin / admin123).'
+        ? `All data and system settings wiped. Your admin account (${req.authUser?.username}) was kept.`
+        : `All database records purged successfully. Your admin account (${req.authUser?.username}) was kept.`
     });
   } catch (err: any) {
     console.error('[Database Wipe Error]', err);
@@ -3314,8 +3508,7 @@ app.post('/api/suppliers', async (req: Request, res: Response) => {
 
     let supplierCode = code?.trim()?.toUpperCase();
     if (!supplierCode) {
-      const count = await prisma.supplier.count();
-      supplierCode = `SUP-${String(count + 1).padStart(3, '0')}`;
+      supplierCode = await nextSequenceNumber(prisma, 'supplier', 'code', 'SUP-', 3);
     }
 
     const supplier = await prisma.supplier.create({
@@ -3508,15 +3701,8 @@ app.post('/api/purchase-orders', async (req: Request, res: Response) => {
       const actualPaymentStatus = paymentStatus || (actualPaid >= totalAmount ? 'PAID' : actualPaid > 0 ? 'PARTIAL' : 'UNPAID');
 
       // Auto-generate PO / GRN number
-      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.purchaseOrder.count({
-        where: {
-          createdAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0))
-          }
-        }
-      });
-      const orderNumber = `GRN-${dateStr}-${String(countToday + 1).padStart(4, '0')}`;
+      const dateStr = businessDateStr();
+      const orderNumber = await nextSequenceNumber(tx, 'purchaseOrder', 'orderNumber', `GRN-${dateStr}-`, 4);
 
       // 1. Create Purchase Order / GRN
       const createdPO = await tx.purchaseOrder.create({
@@ -4561,15 +4747,8 @@ app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
       });
 
       // Generate Loading Number (e.g. LOAD-20261030-001)
-      const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.lorryLoading.count({
-        where: {
-          createdAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0))
-          }
-        }
-      });
-      const loadingNumber = `LOAD-${todayStr}-${(countToday + 1).toString().padStart(3, '0')}`;
+      const todayStr = businessDateStr();
+      const loadingNumber = await nextSequenceNumber(tx, 'lorryLoading', 'loadingNumber', `LOAD-${todayStr}-`, 3);
 
       // Check warehouse stock availability
       for (const item of items) {
@@ -5355,21 +5534,11 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
       }
 
       // Order number
-      const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.order.count({
-        where: {
-          createdAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0))
-          }
-        }
-      });
+      const todayStr = businessDateStr();
       const isPureReturn = (!Array.isArray(items) || items.length === 0) && returnAmount > 0;
       const isExchangeOrder = Boolean(req.body.isExchangeOrder) || ((Array.isArray(items) && items.length > 0) && (Array.isArray(returnItems) && returnItems.length > 0));
-      const orderNumber = isPureReturn
-        ? `RET-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`
-        : (isExchangeOrder
-          ? `EXC-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`
-          : `ORD-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`);
+      const orderPrefix = isPureReturn ? 'RET' : (isExchangeOrder ? 'EXC' : 'ORD');
+      const orderNumber = await nextSequenceNumber(tx, 'order', 'orderNumber', `${orderPrefix}-${todayStr}-`, 4);
 
       // 3. Create Order
       const newOrder = await tx.order.create({
@@ -5432,10 +5601,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
         startOfToday.setHours(0, 0, 0, 0);
         const endOfToday = new Date();
         endOfToday.setHours(23, 59, 59, 999);
-        const countTodayRcpt = await tx.customerPayment.count({
-          where: { createdAt: { gte: startOfToday, lte: endOfToday } }
-        });
-        const rcptNum = `RCPT-${todayStr}-${(countTodayRcpt + 1).toString().padStart(4, '0')}`;
+        const rcptNum = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
         const chqPayment = await tx.customerPayment.create({
           data: {
@@ -5556,10 +5722,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           const applyAmt = Math.min(prevPayAmount, currentBal);
           if (applyAmt <= 0) continue;
 
-          const countTodayRcpt = await tx.customerPayment.count({
-            where: { createdAt: { gte: startOfToday, lte: endOfToday } }
-          });
-          const rcptNum: string = `RCPT-${todayStr}-${(countTodayRcpt + settledReceipts.length + 1).toString().padStart(4, '0')}`;
+          const rcptNum: string = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
           const prevMethod = prevBill.paymentMethod || 'CASH';
 
@@ -6009,11 +6172,8 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
       }
 
       // Generate Transfer Number (e.g. TRF-20261120-001)
-      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.lorryStockTransfer.count({
-        where: { createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) } }
-      });
-      const transferNumber = `TRF-${dateStr}-${(countToday + 1).toString().padStart(3, '0')}`;
+      const dateStr = businessDateStr();
+      const transferNumber = await nextSequenceNumber(tx, 'lorryStockTransfer', 'transferNumber', `TRF-${dateStr}-`, 3);
 
       // Create Transfer Header Record
       const transfer = await tx.lorryStockTransfer.create({
@@ -6425,8 +6585,7 @@ app.post('/api/customers', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Name, Phone, and Delivery Address are required.' });
     }
 
-    const count = await prisma.customer.count();
-    const code = `CUST-${(count + 1).toString().padStart(3, '0')}`;
+    const code = await nextSequenceNumber(prisma, 'customer', 'code', 'CUST-', 3);
 
     const customer = await prisma.customer.create({
       data: {
@@ -6672,7 +6831,8 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
       notes,
       collectedBy,
       lorryId,
-      allocations // optional array of { orderId: string, amount: number }
+      allocations, // optional array of { orderId: string, amount: number }
+      clientRef // optional unique id from the device, so a retried request is not recorded twice
     } = req.body;
 
     const payAmount = parseFloat(amount);
@@ -6685,23 +6845,29 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
       include: { route: true }
     });
 
-    // Generate unique receipt number: RCPT-YYYYMMDD-XXXX
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
-    const startOfToday = new Date(today);
-    startOfToday.setHours(0, 0, 0, 0);
-    const endOfToday = new Date(today);
-    endOfToday.setHours(23, 59, 59, 999);
-
-    const countToday = await prisma.customerPayment.count({
-      where: {
-        createdAt: {
-          gte: startOfToday,
-          lte: endOfToday
-        }
+    // Idempotency: if this device already delivered this exact collection (e.g. the first
+    // response was lost on a weak mobile connection), return the original receipt.
+    const cleanClientRef = typeof clientRef === 'string' && clientRef.trim() ? `SYNC:${clientRef.trim()}` : null;
+    if (cleanClientRef) {
+      const alreadyRecorded = await prisma.customerPayment.findFirst({
+        where: { customerId: id, reference: { contains: cleanClientRef } },
+        include: { customer: true, lorry: true }
+      });
+      if (alreadyRecorded) {
+        return res.status(200).json({
+          message: `Payment already recorded. Receipt: ${alreadyRecorded.receiptNumber}.`,
+          payment: alreadyRecorded,
+          allocations: [],
+          customer: alreadyRecorded.customer,
+          duplicate: true
+        });
       }
-    });
-    const receiptNumber = `RCPT-${dateStr}-${(countToday + 1).toString().padStart(4, '0')}`;
+    }
+    const storedReference = [reference?.trim(), cleanClientRef].filter(Boolean).join(' | ') || null;
+
+    // Generate unique receipt number: RCPT-YYYYMMDD-XXXX
+    const dateStr = businessDateStr();
+    const receiptNumber = await nextSequenceNumber(prisma, 'customerPayment', 'receiptNumber', `RCPT-${dateStr}-`, 4);
 
     // Execute in transaction: create payment receipt, create allocations, update bill balances, decrement customer balance
     const result = await prisma.$transaction(async (tx) => {
@@ -6715,7 +6881,7 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
           bankName: bankName?.trim() || null,
           chequeDate: chequeDate ? new Date(chequeDate) : null,
           chequeStatus: paymentMethod === 'CHEQUE' ? 'PENDING' : null,
-          reference: reference?.trim() || null,
+          reference: storedReference,
           notes: notes?.trim() || null,
           collectedBy: collectedBy?.trim() || null,
           lorryId: lorryId || null
@@ -7588,21 +7754,11 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         }
       }
 
-      const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.order.count({
-        where: {
-          createdAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0))
-          }
-        }
-      });
+      const todayStr = businessDateStr();
       const isPureReturn = (!Array.isArray(items) || items.length === 0) && returnAmount > 0;
       const isExchangeOrder = Boolean(req.body.isExchangeOrder) || ((Array.isArray(items) && items.length > 0) && (Array.isArray(returnItems) && returnItems.length > 0));
-      const orderNumber = isPureReturn
-        ? `RET-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`
-        : (isExchangeOrder
-          ? `EXC-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`
-          : `ORD-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`);
+      const orderPrefix = isPureReturn ? 'RET' : (isExchangeOrder ? 'EXC' : 'ORD');
+      const orderNumber = await nextSequenceNumber(tx, 'order', 'orderNumber', `${orderPrefix}-${todayStr}-`, 4);
 
       const createdOrder = await tx.order.create({
         data: {
@@ -7658,10 +7814,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         startOfToday.setHours(0, 0, 0, 0);
         const endOfToday = new Date();
         endOfToday.setHours(23, 59, 59, 999);
-        const countTodayRcpt = await tx.customerPayment.count({
-          where: { createdAt: { gte: startOfToday, lte: endOfToday } }
-        });
-        const rcptNum = `RCPT-${todayStr}-${(countTodayRcpt + 1).toString().padStart(4, '0')}`;
+        const rcptNum = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
         const chqPayment = await tx.customerPayment.create({
           data: {
@@ -7753,10 +7906,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           const applyAmt = Math.min(prevPayAmount, currentBal);
           if (applyAmt <= 0) continue;
 
-          const countTodayRcpt = await tx.customerPayment.count({
-            where: { createdAt: { gte: startOfToday, lte: endOfToday } }
-          });
-          const rcptNum: string = `RCPT-${todayStr}-${(countTodayRcpt + settledReceipts.length + 1).toString().padStart(4, '0')}`;
+          const rcptNum: string = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
           const paymentReceipt: any = await tx.customerPayment.create({
             data: {
@@ -8161,17 +8311,8 @@ app.post('/api/pre-orders', async (req: Request, res: Response) => {
 
     const createdPreOrder = await prisma.$transaction(async (tx) => {
       // 1. Generate unique sequential preOrderNumber (e.g. PRE-20261122-0001)
-      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const countToday = await tx.preOrder.count({
-        where: {
-          createdAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0)),
-            lte: new Date(new Date().setHours(23, 59, 59, 999))
-          }
-        }
-      });
-      const seq = String(countToday + 1).padStart(4, '0');
-      const preOrderNumber = `PRE-${dateStr}-${seq}`;
+      const dateStr = businessDateStr();
+      const preOrderNumber = await nextSequenceNumber(tx, 'preOrder', 'preOrderNumber', `PRE-${dateStr}-`, 4);
 
       // 2. Fetch products to get accurate unit prices
       const productIds = items.map((i: any) => i.productId);
@@ -10015,16 +10156,8 @@ app.post('/api/expenses', async (req: Request, res: Response) => {
     }
 
     const expenseDate = date ? new Date(date) : new Date();
-    const todayStr = expenseDate.toISOString().slice(0, 10).replace(/-/g, '');
-    const countToday = await prisma.expense.count({
-      where: {
-        date: {
-          gte: new Date(new Date(expenseDate).setHours(0, 0, 0, 0)),
-          lte: new Date(new Date(expenseDate).setHours(23, 59, 59, 999))
-        }
-      }
-    });
-    const expenseNumber = `EXP-${todayStr}-${(countToday + 1).toString().padStart(4, '0')}`;
+    const todayStr = businessDateStr(expenseDate);
+    const expenseNumber = await nextSequenceNumber(prisma, 'expense', 'expenseNumber', `EXP-${todayStr}-`, 4);
 
     // Auto-link active loading if lorryId is specified without loadingId
     let finalLoadingId = loadingId || null;
@@ -10203,8 +10336,7 @@ app.post('/api/manufacturing/recipes', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Recipe name, target finished product, and at least 1 raw material / component are required.' });
     }
 
-    const count = await prisma.recipe.count();
-    const code = `BOM-${(count + 1).toString().padStart(3, '0')}`;
+    const code = await nextSequenceNumber(prisma, 'recipe', 'code', 'BOM-', 3);
 
     const recipe = await prisma.recipe.create({
       data: {
@@ -10382,16 +10514,8 @@ app.post('/api/manufacturing/production-runs', async (req: Request, res: Respons
 
     // Generate batch number BATCH-YYYYMMDD-XXXX
     const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
-    const countToday = await prisma.productionRun.count({
-      where: {
-        createdAt: {
-          gte: new Date(new Date().setHours(0, 0, 0, 0)),
-          lte: new Date(new Date().setHours(23, 59, 59, 999))
-        }
-      }
-    });
-    const batchNumber = `BATCH-${dateStr}-${(countToday + 1).toString().padStart(4, '0')}`;
+    const dateStr = businessDateStr(today);
+    const batchNumber = await nextSequenceNumber(prisma, 'productionRun', 'batchNumber', `BATCH-${dateStr}-`, 4);
 
     // Calculate component quantities and costs
     let totalRawMaterialCost = 0;
@@ -10747,8 +10871,7 @@ app.post('/api/hr/employees', async (req: Request, res: Response) => {
     }
 
     // Auto-generate employee number EMP-001, EMP-002...
-    const countTotal = await prisma.employee.count();
-    const employeeNumber = `EMP-${(countTotal + 1).toString().padStart(3, '0')}`;
+    const employeeNumber = await nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'EMP-', 3);
 
     const newEmployee = await prisma.employee.create({
       data: {
@@ -11184,9 +11307,8 @@ app.post('/api/hr/advances', async (req: Request, res: Response) => {
 
     const employee = await prisma.employee.findUniqueOrThrow({ where: { id: employeeId } });
 
-    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const countTotal = await prisma.salaryAdvance.count();
-    const advanceNumber = `ADV-${todayStr}-${(countTotal + 1).toString().padStart(4, '0')}`;
+    const todayStr = businessDateStr();
+    const advanceNumber = await nextSequenceNumber(prisma, 'salaryAdvance', 'advanceNumber', `ADV-${todayStr}-`, 4);
     const advanceDate = date ? new Date(date) : new Date();
 
     const result = await prisma.$transaction(async (tx) => {
@@ -11207,14 +11329,7 @@ app.post('/api/hr/advances', async (req: Request, res: Response) => {
 
       // 2. WIRED TO WHOLE APP: Auto-create Expense entry under SALARIES so cash outflow is tracked immediately
       if (syncToExpense) {
-        const countExpensesToday = await tx.expense.count({
-          where: {
-            createdAt: {
-              gte: new Date(new Date().setHours(0, 0, 0, 0))
-            }
-          }
-        });
-        const expenseNumber = `EXP-${todayStr}-${(countExpensesToday + 1).toString().padStart(4, '0')}`;
+        const expenseNumber = await nextSequenceNumber(tx, 'expense', 'expenseNumber', `EXP-${todayStr}-`, 4);
 
         await tx.expense.create({
           data: {
@@ -11487,9 +11602,14 @@ app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
     const totalDeductions = advancesDeducted + epfDeduction + totalOtherDeductions;
     const netPayable = Math.max(0, grossEarnings - totalDeductions);
 
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const countTotal = await prisma.payroll.count();
-    const payslipNumber = `PAY-${parsedYear}${parsedMonth.toString().padStart(2, '0')}-${(countTotal + 1).toString().padStart(4, '0')}`;
+    const dateStr = businessDateStr();
+    const payslipNumber = await nextSequenceNumber(
+      prisma,
+      'payroll',
+      'payslipNumber',
+      `PAY-${parsedYear}${parsedMonth.toString().padStart(2, '0')}-`,
+      4
+    );
 
     const absentNote = absentDed > 0 ? `Unpaid Absence: -Rs. ${absentDed.toLocaleString()} (${totalUnpaidAbsences} days)` : '';
     const combinedNotes = [notes?.trim(), absentNote].filter(Boolean).join(' | ') || null;
@@ -11540,14 +11660,7 @@ app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
 
       // 3. WIRED TO WHOLE APP: Auto-create business Expense if PAID
       if (paymentStatus === 'PAID' && syncToExpense && netPayable > 0) {
-        const countTodayExp = await tx.expense.count({
-          where: {
-            createdAt: {
-              gte: new Date(new Date().setHours(0, 0, 0, 0))
-            }
-          }
-        });
-        const expenseNumber = `EXP-${dateStr}-${(countTodayExp + 1).toString().padStart(4, '0')}`;
+        const expenseNumber = await nextSequenceNumber(tx, 'expense', 'expenseNumber', `EXP-${dateStr}-`, 4);
 
         const createdExpense = await tx.expense.create({
           data: {
@@ -11618,13 +11731,8 @@ app.put('/api/hr/payroll/:id/status', async (req: Request, res: Response) => {
 
       // If transitioning to PAID and no expense exists yet, create OPEX record
       if (status === 'PAID' && !existing.expenseId && existing.netPayable > 0) {
-        const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-        const countTodayExp = await tx.expense.count({
-          where: {
-            createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) }
-          }
-        });
-        const expenseNumber = `EXP-${dateStr}-${(countTodayExp + 1).toString().padStart(4, '0')}`;
+        const dateStr = businessDateStr();
+        const expenseNumber = await nextSequenceNumber(tx, 'expense', 'expenseNumber', `EXP-${dateStr}-`, 4);
 
         const createdExpense = await tx.expense.create({
           data: {
@@ -11735,8 +11843,13 @@ app.get('/api/hr/summary', async (_req: Request, res: Response) => {
   }
 });
 
-app.get('/api/settings', (_req: Request, res: Response) => {
-  res.json(getSettings());
+app.get('/api/settings', (req: Request, res: Response) => {
+  const settings = { ...getSettings() };
+  // Reps and suppliers must not learn the credit-override PIN
+  if (req.authUser?.role !== 'ADMIN') {
+    delete settings.adminCreditPasscode;
+  }
+  res.json(settings);
 });
 
 app.put('/api/settings', (req: Request, res: Response) => {
@@ -11941,172 +12054,26 @@ if (fs.existsSync(distPath)) {
   console.log(`[Express] Serving static web bundle from ${distPath}`);
   app.use(express.static(distPath));
 
-  app.get('*', (req: Request, res: Response) => {
-    if (!req.path.startsWith('/api')) {
-      res.sendFile(path.join(distPath, 'index.html'));
+  // SPA fallback. API paths must be passed on: some /api routes are registered
+  // below this point, and without next() those requests would hang forever.
+  app.get('*', (req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      return next();
     }
+    res.sendFile(path.join(distPath, 'index.html'));
   });
 }
 
+// First run: no demo data and no default passwords. When there are no users yet,
+// the login screen asks whoever opens the app to create the administrator account.
 async function seedIfEmpty() {
   try {
-    // Ensure default Administrator exists
-    const adminUser = await prisma.user.findFirst({ where: { role: 'ADMIN' } });
-    if (!adminUser) {
-      console.log('[System Init] Creating initial administrator account...');
-      await prisma.user.create({
-        data: {
-          username: 'admin',
-          password: 'admin123',
-          fullName: 'Administrator',
-          role: 'ADMIN'
-        }
-      });
-      console.log('[System Init] Default admin user initialized: admin / admin123');
-    }
-
-    // Ensure default Enterprise Supplier exists (Tier 1 Principal)
-    const supplierUser = await prisma.user.findFirst({ where: { role: 'SUPPLIER' } });
-    if (!supplierUser) {
-      console.log('[System Init] Initializing Enterprise Supplier Principal...');
-      let firstSupplier = await prisma.supplier.findFirst();
-      if (!firstSupplier) {
-        firstSupplier = await prisma.supplier.create({
-          data: {
-            code: 'SUP-001',
-            name: 'Ceylon FMCG Brands (Pvt) Ltd',
-            contactPerson: 'Mr. Rohan Perera',
-            phone: '+94 11 234 5678',
-            email: 'supply@ceylonfmcg.lk',
-            address: '42, Industrial Zone, Colombo',
-            city: 'Colombo',
-            paymentTerms: 'NET 30',
-            outstandingBalance: 125000.0
-          }
-        });
-      }
-
-      await prisma.user.create({
-        data: {
-          username: 'supplier',
-          password: 'supplier123',
-          fullName: 'Principal Supplier Director',
-          role: 'SUPPLIER',
-          supplierId: firstSupplier.id
-        }
-      });
-      console.log('[System Init] Default supplier user initialized: supplier / supplier123');
-
-      // Link any unassigned products to this principal supplier so dashboard is populated
-      if (firstSupplier) {
-        await prisma.product.updateMany({
-          where: { supplierId: null },
-          data: { supplierId: firstSupplier.id }
-        });
-      }
-    }
-
-    const employeeCount = await prisma.employee.count();
-    if (employeeCount === 0) {
-      console.log('[System Init] Clean employee database detected. Initializing staff records...');
-      const firstLorry = await prisma.lorry.findFirst();
-      const firstRepUser = await prisma.user.findFirst({ where: { role: 'REP' } });
-
-      await prisma.employee.createMany({
-        data: [
-          {
-            employeeNumber: 'EMP-001',
-            fullName: firstRepUser?.fullName || 'Sunimal Perera',
-            callingName: firstRepUser?.username || 'Sunimal',
-            nicNumber: '198824501234',
-            phone: firstRepUser?.phone || '+94 77 123 4567',
-            address: '45, Kandy Road, Kadugannawa',
-            designation: 'Route Sales Representative',
-            department: 'SALES_FLEET',
-            employmentType: 'FULL_TIME',
-            basicSalary: 45000.0,
-            dailyRate: 0.0,
-            otHourlyRate: 350.0,
-            allowances: 8000.0,
-            commissionRate: 1.5,
-            bankName: 'Commercial Bank',
-            branchName: 'Kandy',
-            accountNumber: '8004123890',
-            epfNumber: 'EPF-88241',
-            userId: firstRepUser?.id || null,
-            lorryId: firstLorry?.id || null,
-            notes: 'Senior route sales rep for city bread runs'
-          },
-          {
-            employeeNumber: 'EMP-002',
-            fullName: 'Nimal Bandara',
-            callingName: 'Nimal',
-            nicNumber: '198514506789',
-            phone: '+94 71 987 6543',
-            address: '12, Main Street, Mawanella',
-            designation: 'Distribution Lorry Driver',
-            department: 'SALES_FLEET',
-            employmentType: 'FULL_TIME',
-            basicSalary: 40000.0,
-            dailyRate: 0.0,
-            otHourlyRate: 300.0,
-            allowances: 6000.0,
-            commissionRate: 0.5,
-            bankName: 'People\'s Bank',
-            branchName: 'Mawanella',
-            accountNumber: '2045612345',
-            epfNumber: 'EPF-85145',
-            lorryId: firstLorry?.id || null,
-            notes: 'Heavy vehicle licensed driver'
-          },
-          {
-            employeeNumber: 'EMP-003',
-            fullName: 'Chaminda Silva',
-            callingName: 'Chaminda',
-            nicNumber: '199021503456',
-            phone: '+94 76 543 2109',
-            address: '88, Temple Road, Pilimathalawa',
-            designation: 'Head Master Baker',
-            department: 'MANUFACTURING',
-            employmentType: 'FULL_TIME',
-            basicSalary: 55000.0,
-            dailyRate: 0.0,
-            otHourlyRate: 400.0,
-            allowances: 5000.0,
-            commissionRate: 0.0,
-            bankName: 'Bank of Ceylon',
-            branchName: 'Pilimathalawa',
-            accountNumber: '7012345678',
-            epfNumber: 'EPF-90215',
-            notes: 'Bakery production and recipe manager'
-          },
-          {
-            employeeNumber: 'EMP-004',
-            fullName: 'K. G. Priyantha',
-            callingName: 'Priyantha',
-            nicNumber: '199218507890',
-            phone: '+94 78 234 5678',
-            address: '115/1A1, Udumulla Road, Himbutana, Angoda',
-            designation: 'Central Warehouse Storekeeper',
-            department: 'WAREHOUSE',
-            employmentType: 'FULL_TIME',
-            basicSalary: 38000.0,
-            dailyRate: 0.0,
-            otHourlyRate: 280.0,
-            allowances: 4000.0,
-            commissionRate: 0.0,
-            bankName: 'Hatton National Bank',
-            branchName: 'Angoda',
-            accountNumber: '1098765432',
-            epfNumber: 'EPF-92185',
-            notes: 'Morning lorry dispatch and warehouse inventory keeper'
-          }
-        ]
-      });
-      console.log('[System Init] Seeded 4 initial distribution staff records.');
+    const userCount = await prisma.user.count();
+    if (userCount === 0) {
+      console.log('[System Init] No user accounts yet. Open the app to create the administrator account.');
     }
   } catch (err) {
-    console.error('[System Init] User init check skipped:', err);
+    console.error('[System Init] User check skipped:', err);
   }
 }
 
@@ -12260,6 +12227,12 @@ app.get('/api/reports/empty-bottles', async (req: Request, res: Response) => {
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
+});
+
+// Unknown API routes: answer with a JSON 404 instead of leaving the request open.
+// Must stay after every other /api route.
+app.use('/api', (req: Request, res: Response) => {
+  res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
 });
 
 app.listen(Number(PORT), HOST, async () => {

@@ -1,4 +1,5 @@
 import { API_BASE_URL, getCustomServerUrl } from './api';
+import { getAuthToken } from './authSession';
 
 export interface LiveSyncEvent {
   version: number;
@@ -81,7 +82,9 @@ export const LiveSyncService = {
       }
 
       try {
-        const url = `${getLiveBaseUrl()}/events/stream`;
+        const token = getAuthToken();
+        if (!token) return; // not logged in online; version polling still works
+        const url = `${getLiveBaseUrl()}/events/stream?token=${encodeURIComponent(token)}`;
         eventSource = new EventSource(url);
 
         eventSource.addEventListener('connected', (e: MessageEvent) => {

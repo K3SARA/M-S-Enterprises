@@ -48,6 +48,7 @@ import {
 } from '../types';
 
 import { Capacitor } from '@capacitor/core';
+import { getAuthToken, clearAuthSession, AUTH_EXPIRED_EVENT } from './authSession';
 
 export const DEFAULT_MOBILE_SERVER_URL = 'http://192.168.201.15:4812';
 
@@ -102,6 +103,31 @@ const api = axios.create({
   },
   timeout: 15000
 });
+
+// Send the login token with every request
+api.interceptors.request.use(config => {
+  const token = getAuthToken();
+  if (token) {
+    config.headers = config.headers || {};
+    (config.headers as any).Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Token missing, expired, or revoked (password changed / user deactivated): back to login.
+// A wrong password on the login form is also a 401 but has no code, so it is left alone.
+api.interceptors.response.use(
+  response => response,
+  error => {
+    if (error?.response?.status === 401 && error.response.data?.code === 'AUTH_REQUIRED') {
+      clearAuthSession();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 export const ProductService = {
   getAll: (lowStock?: boolean, search?: string) =>
@@ -248,6 +274,7 @@ export const CustomerService = {
     collectedBy?: string;
     lorryId?: string;
     allocations?: { orderId: string; amount: number }[];
+    clientRef?: string;
   }) => api.post<{ message: string; payment: CustomerPayment; customer: Customer }>(`/customers/${id}/payments`, payload).then(r => r.data),
   getPayments: (id: string) =>
     api.get<CustomerPayment[]>(`/customers/${id}/payments`).then(r => r.data),
@@ -470,7 +497,11 @@ export const ManufacturingService = {
 
 export const AuthService = {
   login: (credentials: { username: string; password: string }) =>
-    api.post<{ user: User }>('/auth/login', credentials).then(r => r.data),
+    api.post<{ user: User; token: string }>('/auth/login', credentials).then(r => r.data),
+  getSetupStatus: () =>
+    api.get<{ needsSetup: boolean }>('/auth/setup-status', { timeout: 5000 }).then(r => r.data),
+  setupFirstAdmin: (data: { fullName: string; username: string; password: string }) =>
+    api.post<{ user: User; token: string }>('/auth/setup', data).then(r => r.data),
   getUsers: () =>
     api.get<User[]>('/users').then(r => r.data),
   createUser: (data: {

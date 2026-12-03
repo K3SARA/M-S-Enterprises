@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Lock,
   User as UserIcon,
@@ -9,8 +9,7 @@ import {
   Settings,
   CheckCircle2,
   RefreshCw,
-  Wifi,
-  WifiOff
+  Wifi
 } from 'lucide-react';
 import {
   AuthService,
@@ -20,64 +19,17 @@ import {
   testServerUrl,
   DEFAULT_MOBILE_SERVER_URL
 } from '../services/api';
+import {
+  setAuthSession,
+  saveOfflineCredential,
+  checkOfflineCredential,
+  removeOfflineCredential
+} from '../services/authSession';
 import { User } from '../types';
 
 interface LoginProps {
   onLoginSuccess: (user: User) => void;
 }
-
-const DEFAULT_OFFLINE_ACCOUNTS: Record<string, { password: string; user: User }> = {
-  navin: {
-    password: 'navin123',
-    user: {
-      id: 'rep-navin-offline',
-      username: 'navin',
-      fullName: 'Navin (Sales Rep)',
-      role: 'REP',
-      status: 'ACTIVE',
-      phone: '0773669913',
-      lorryId: 'lorry-1',
-      lorry: {
-        id: 'lorry-1',
-        vehicleNumber: 'WP ND-4589',
-        driverName: 'Saman Kumara',
-        routeId: 'route-1',
-        routeName: 'Route 1 - Kandy & Central Highway',
-        routeCode: 'RT-01'
-      }
-    }
-  },
-  admin: {
-    password: 'admin123',
-    user: {
-      id: 'admin-offline',
-      username: 'admin',
-      fullName: 'Managing Director',
-      role: 'ADMIN',
-      status: 'ACTIVE',
-      phone: '0707077551'
-    }
-  },
-  supplier: {
-    password: 'supplier123',
-    user: {
-      id: 'supplier-offline',
-      username: 'supplier',
-      fullName: 'Ceylon Agro Suppliers',
-      role: 'SUPPLIER',
-      status: 'ACTIVE',
-      supplierId: 'sup-1',
-      supplier: {
-        id: 'sup-1',
-        code: 'SUP-01',
-        name: 'Ceylon Agro Suppliers',
-        phone: '0112345678',
-        email: 'info@ceylonagro.lk',
-        outstandingBalance: 125000
-      }
-    }
-  }
-};
 
 export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [username, setUsername] = useState('');
@@ -87,6 +39,21 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // First-run setup: the server has no users yet, so create the administrator here
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupFullName, setSetupFullName] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
+
+  const refreshSetupStatus = () => {
+    AuthService.getSetupStatus()
+      .then(status => setNeedsSetup(Boolean(status.needsSetup)))
+      .catch(() => setNeedsSetup(false)); // offline or older server: normal login
+  };
+
+  useEffect(() => {
+    refreshSetupStatus();
+  }, []);
+
   // Server Settings Modal State
   const [showServerModal, setShowServerModal] = useState(false);
   const [serverInputUrl, setServerInputUrl] = useState(() => {
@@ -94,16 +61,6 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
   });
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionTestResult, setConnectionTestResult] = useState<{ success: boolean; message: string } | null>(null);
-
-  // Cached user for offline login
-  const cachedUser: User | null = (() => {
-    try {
-      const raw = localStorage.getItem('distributor_auth_user');
-      return raw ? JSON.parse(raw) : null;
-    } catch {
-      return null;
-    }
-  })();
 
   const handleTestConnection = async () => {
     setTestingConnection(true);
@@ -122,10 +79,54 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
     setCustomServerUrl(serverInputUrl);
     setShowServerModal(false);
     setErrorMessage(null);
+    refreshSetupStatus();
+  };
+
+  const handleSetupSubmit = async () => {
+    const cleanName = setupFullName.trim();
+    const cleanUser = username.trim();
+    const cleanPass = password.trim();
+    if (!cleanName || !cleanUser) {
+      setErrorMessage('Please enter your full name and a username.');
+      return;
+    }
+    if (cleanPass.length < 8) {
+      setErrorMessage('Choose a password of at least 8 characters.');
+      return;
+    }
+    if (cleanPass !== setupConfirmPassword.trim()) {
+      setErrorMessage('The two passwords do not match.');
+      return;
+    }
+
+    setLoading(true);
+    setErrorMessage(null);
+    try {
+      const { user, token } = await AuthService.setupFirstAdmin({
+        fullName: cleanName,
+        username: cleanUser,
+        password: cleanPass
+      });
+      setAuthSession(user, token);
+      saveOfflineCredential(cleanUser, cleanPass, user, token);
+      onLoginSuccess(user);
+    } catch (err: any) {
+      if (err.response?.status === 409) {
+        // Someone else finished setup first: switch back to normal login
+        setNeedsSetup(false);
+      }
+      setErrorMessage(err.response?.data?.error || 'Could not create the administrator account. Check the server connection.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (needsSetup) {
+      await handleSetupSubmit();
+      return;
+    }
     if (!username.trim() || !password.trim()) {
       setErrorMessage('Please enter both username and password.');
       return;
@@ -140,52 +141,33 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         password: password.trim()
       });
 
-      const user = response.user;
-      localStorage.setItem('distributor_auth_user', JSON.stringify(user));
-      try {
-        const rawMap = localStorage.getItem('distributor_offline_users_map');
-        const usersMap = rawMap ? JSON.parse(rawMap) : {};
-        usersMap[user.username.toLowerCase()] = user;
-        localStorage.setItem('distributor_offline_users_map', JSON.stringify(usersMap));
-      } catch { }
+      const { user, token } = response;
+      setAuthSession(user, token);
+      // Remember a hash of this password so the same person can log in on this device without a connection
+      saveOfflineCredential(username, password.trim(), user, token);
       onLoginSuccess(user);
     } catch (err: any) {
       console.error('Login failure:', err);
       const isNetError = !err.response || err.code === 'ERR_NETWORK' || err.message?.toLowerCase().includes('network');
       if (isNetError) {
-        const cleanUser = username.trim().toLowerCase();
-        const cleanPass = password.trim();
-
-        // 1. Check if matches locally cached user credentials
-        if (cachedUser && cachedUser.username.toLowerCase() === cleanUser) {
-          onLoginSuccess(cachedUser);
-          return;
-        }
-
-        // 2. Check persistent offline user profiles saved from previous online logins (survives logout)
-        try {
-          const rawMap = localStorage.getItem('distributor_offline_users_map');
-          const usersMap = rawMap ? JSON.parse(rawMap) : {};
-          const savedProfile = usersMap[cleanUser];
-          if (savedProfile) {
-            localStorage.setItem('distributor_auth_user', JSON.stringify(savedProfile));
-            onLoginSuccess(savedProfile);
-            return;
-          }
-        } catch { }
-
-        // 3. Check if matches preconfigured offline accounts
-        const matchedAccount = DEFAULT_OFFLINE_ACCOUNTS[cleanUser];
-        if (matchedAccount && matchedAccount.password === cleanPass) {
-          localStorage.setItem('distributor_auth_user', JSON.stringify(matchedAccount.user));
-          onLoginSuccess(matchedAccount.user);
+        // Offline login: only for someone who has logged in online on this device before,
+        // and only with the same password.
+        const offline = checkOfflineCredential(username, password.trim());
+        if (offline) {
+          setAuthSession(offline.user, offline.token);
+          onLoginSuccess(offline.user);
           return;
         }
 
         setErrorMessage(
-          `Server offline. You can tap "⚡ Work in Offline Mode" below to bill without internet, or check Wi-Fi/Server Settings.`
+          'Cannot reach the server. Offline login works only on a device where this user has logged in online before, with the same password. Check Wi-Fi or Server Settings.'
         );
       } else {
+        // The server rejected these credentials (e.g. the password was changed by an admin),
+        // so stop accepting the old password for offline login on this device.
+        if (err.response?.status === 401) {
+          removeOfflineCredential(username);
+        }
         setErrorMessage(
           err.response?.data?.error || 'Invalid credentials. Please verify username and password.'
         );
@@ -245,6 +227,29 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         )}
 
         <form onSubmit={handleLoginSubmit} className="space-y-4">
+          {needsSetup && (
+            <>
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs">
+                <span className="font-bold block mb-0.5">Welcome! Create the administrator account</span>
+                No accounts exist yet. The account you create here will be the main administrator.
+              </div>
+              {/* Full name (setup only) */}
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-700">
+                  <UserIcon className="w-4 h-4 stroke-[2]" />
+                </div>
+                <input
+                  type="text"
+                  value={setupFullName}
+                  onChange={(e) => setSetupFullName(e.target.value)}
+                  placeholder="Your full name"
+                  required
+                  className="w-full bg-white border border-[#cfd4dc] rounded-xs pl-10 pr-4 py-2.5 text-xs sm:text-sm text-slate-900 placeholder:italic placeholder-slate-400 focus:outline-none focus:border-slate-800 transition"
+                />
+              </div>
+            </>
+          )}
+
           {/* Username */}
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-700">
@@ -285,6 +290,22 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
             </button>
           </div>
 
+          {needsSetup && (
+            <div className="relative">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-700">
+                <Lock className="w-4 h-4 stroke-[2]" />
+              </div>
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={setupConfirmPassword}
+                onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                placeholder="Confirm password (min. 8 characters)"
+                required
+                className="w-full bg-white border border-[#cfd4dc] rounded-xs pl-10 pr-4 py-2.5 text-xs sm:text-sm text-slate-900 placeholder:italic placeholder-slate-400 focus:outline-none focus:border-slate-800 transition"
+              />
+            </div>
+          )}
+
           {/* Remember Me & Help */}
           <div className="flex items-center justify-between text-[11px] sm:text-xs text-slate-400 pt-0.5">
             <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-600 select-none">
@@ -305,28 +326,9 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
               disabled={loading}
               className="w-full bg-[#0C3B9B] hover:bg-[#082C78] text-white font-bold text-xs tracking-wide py-2.5 px-8 rounded-xl transition disabled:opacity-50 cursor-pointer shadow-md shadow-[#0C3B9B]/25 border border-[#C59B27]/40 hover:border-[#C59B27] active:scale-[0.98]"
             >
-              {loading ? 'Authenticating...' : 'Log in to M&S Console'}
-            </button>
-          </div>
-
-          {/* Universal Offline Entry Button (No Internet Needed) */}
-          <div className="pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                const targetUser = cachedUser || DEFAULT_OFFLINE_ACCOUNTS.navin.user;
-                localStorage.setItem('distributor_auth_user', JSON.stringify(targetUser));
-                onLoginSuccess(targetUser);
-              }}
-              className="w-full py-2.5 px-3 bg-gradient-to-r from-amber-50 via-amber-100/70 to-amber-50 hover:from-amber-100 hover:to-amber-200 border border-amber-300 text-amber-900 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer shadow-2xs active:scale-98"
-              title="Work completely offline without any internet connection"
-            >
-              <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-              <span>
-                {cachedUser
-                  ? `⚡ Enter Offline Mode (${cachedUser.fullName || cachedUser.username})`
-                  : '⚡ Work in Offline Mode (No Internet Needed)'}
-              </span>
+              {needsSetup
+                ? (loading ? 'Creating account...' : 'Create Administrator Account')
+                : (loading ? 'Authenticating...' : 'Log in to M&S Console')}
             </button>
           </div>
 

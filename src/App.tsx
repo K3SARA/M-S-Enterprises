@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { clearAuthSession, AUTH_EXPIRED_EVENT } from './services/authSession';
 import {
   Menu,
   LayoutDashboard,
@@ -69,13 +70,21 @@ export const AppContent: React.FC = () => {
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('distributor_auth_user');
+    clearAuthSession();
     try {
       sessionStorage.removeItem('rep_hide_next_stop_card');
       sessionStorage.removeItem('rep_hide_route_strip_card');
     } catch { }
     setCurrentUser(null);
   };
+
+  // The server rejected the saved token (expired, password changed, user deactivated).
+  // Offline bills and collections stay queued and sync after the next login.
+  useEffect(() => {
+    const onExpired = () => setCurrentUser(null);
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, []);
 
   // 1. Unauthenticated: Render dedicated Login Page
   if (!currentUser) {

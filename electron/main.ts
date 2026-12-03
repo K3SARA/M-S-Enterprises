@@ -24,8 +24,8 @@ function startBackendServer() {
 
     // Seed initial database if it doesn't exist
     const defaultTemplateDb = isPackaged
-      ? path.join(appRoot, 'prisma/distributor.db')
-      : path.join(__dirname, '../../prisma/distributor.db');
+      ? path.join(appRoot, 'prisma/template.db')
+      : path.join(__dirname, '../../prisma/template.db');
 
     if (!fs.existsSync(dbPath) && fs.existsSync(defaultTemplateDb)) {
       try {
@@ -42,6 +42,7 @@ function startBackendServer() {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
           DATABASE_URL: `file:${dbPath}`,
+          SETTINGS_FILE: path.join(dbDir, 'settings.json'),
           PORT: '4812'
         }
       });

@@ -1135,7 +1135,7 @@ export const Settings: React.FC = () => {
               Reset App &amp; Wipe All Data (Start From Beginning)
             </span>
             <span className="text-[11px] text-rose-700/80 block mt-0.5">
-              Permanently deletes all products, price tiers, customers, bills, pre-orders, payments, bank accounts, routes, lorries, staff, and expenses. Restores default Admin login (<span className="font-mono font-bold">admin / admin123</span>).
+              Permanently deletes all products, price tiers, customers, bills, pre-orders, payments, bank accounts, routes, lorries, staff, and expenses. Your own admin account is kept so you can log straight back in; all other user accounts are removed.
             </span>
           </div>
           <button

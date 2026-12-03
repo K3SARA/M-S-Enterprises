@@ -68,7 +68,7 @@ async function wipeAll() {
     console.log('-> Clearing Suppliers...');
     await prisma.supplier.deleteMany();
 
-    console.log('-> Resetting Users (retaining only admin)...');
+    console.log('-> Removing all user accounts...');
     await prisma.user.deleteMany();
 
     // 3. Fleet & Routes
@@ -78,16 +78,8 @@ async function wipeAll() {
     console.log('-> Clearing Routes...');
     await prisma.route.deleteMany();
 
-    // 4. Re-create clean default Administrator user
-    console.log('-> Creating fresh default Admin account...');
-    await prisma.user.create({
-      data: {
-        username: 'admin',
-        password: 'admin123',
-        fullName: 'Administrator',
-        role: 'ADMIN'
-      }
-    });
+    // 4. No default account is created: the app's login page asks for the
+    //    administrator account to be created when the database has no users.
 
     console.log('====================================================');
     console.log('✅ ALL DEMO/SEED DATA HAS BEEN WIPED SUCCESSFULLY!');
@@ -96,7 +88,7 @@ async function wipeAll() {
     console.log('   Products:     0');
     console.log('   Customers:    0');
     console.log('   Orders/Bills: 0');
-    console.log('   Admin Login:  admin / admin123');
+    console.log('   Admin Login:  open the app to create the administrator account');
     console.log('====================================================');
   } catch (err) {
     console.error('[Database Wipe Error]', err);

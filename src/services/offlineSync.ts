@@ -32,6 +32,7 @@ export interface QueuedOfflineCollection {
     notes?: string;
     collectedBy?: string;
     lorryId?: string;
+    clientRef?: string;
   };
   createdAt: string;
   syncError?: string;
@@ -647,7 +648,12 @@ export const OfflineSyncService = {
         inFlightSyncIds.add(col.localId);
 
         try {
-          await CustomerService.recordPayment(col.customerId, col.payload);
+          // clientRef lets the server recognise a collection it already recorded.
+          // Older queued items have none in their payload, so fall back to the queue id.
+          await CustomerService.recordPayment(col.customerId, {
+            ...col.payload,
+            clientRef: col.payload.clientRef || col.localId
+          });
           syncedCount++;
           this.removePendingCollection(col.localId);
           inFlightSyncIds.delete(col.localId);

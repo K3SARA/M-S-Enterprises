@@ -117,6 +117,9 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
       setError(null);
 
       const collector = user?.fullName || lorry?.driverName || 'Route Sales Rep';
+      // One id per collection, shared by the online attempt and any offline retry,
+      // so the server can never record the same cash twice.
+      const localId = `offline_pay_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
       const payload = {
         amount: numAmount,
         paymentMethod,
@@ -125,12 +128,12 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
         chequeDate: chequeDate || undefined,
         notes: notes.trim() || undefined,
         collectedBy: collector,
-        lorryId: lorry?.id || undefined
+        lorryId: lorry?.id || undefined,
+        clientRef: localId
       };
 
       const queueOfflinePayment = (): CustomerPayment => {
         const nowIso = new Date().toISOString();
-        const localId = `offline_pay_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
         const receiptNumber = `OFF-PAY-${Date.now().toString().slice(-6)}`;
         OfflineSyncService.saveOfflineCollection({
           localId,

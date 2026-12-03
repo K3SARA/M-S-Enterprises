@@ -24,7 +24,7 @@ This guide walks you through hosting your distribution system on **[Railway](htt
 The Express server automatically:
 1. Serves the **React web frontend** from `dist/` on all standard routes.
 2. Handles all **REST API requests** at `/api/...`.
-3. Runs database migrations automatically at startup via `npx prisma db push`.
+3. Applies schema changes automatically at startup via `prisma db push`. Changes that only add things (new tables, new optional columns) are applied. A change that would delete data (dropping a column or table) is **refused**: the deploy fails and your data is untouched. See *Schema changes that would delete data* below.
 
 ---
 
@@ -61,7 +61,9 @@ Your repository is already pushed and up-to-date:
 3. Click **+ Add Variable Reference**.
 4. Select `DATABASE_URL` from the PostgreSQL service dropdown.
    *(Railway will link the internal variable reference, e.g. `${{Postgres.DATABASE_URL}}`)*.
-5. Railway will automatically trigger a redeploy.
+5. Add a second variable: `AUTH_SECRET`, set to at least 32 random characters. It signs login tokens; without it, everyone has to log in again after every deploy. Generate one with:
+   `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`
+6. Railway will automatically trigger a redeploy.
 
 ---
 
@@ -75,11 +77,13 @@ Your repository is already pushed and up-to-date:
 
 ---
 
-## 🔑 Default Login Credentials
-Once deployed, the database initializes with:
-- **Username:** `admin`
-- **Password:** `admin123`
-- **Role:** Administrator (Full desktop & mobile access)
+## 🔑 First Login (Create the Administrator)
+There are no default accounts or passwords. On a new, empty database the login page shows
+**"Create the administrator account"**: enter your name, a username and a password (at least 8
+characters). That account becomes the main administrator, and the setup form disappears for good.
+
+> **Do this straight after the first deploy.** Until the administrator exists, anyone who opens
+> the public URL could create it. Setup can only ever run while the database has no users.
 
 ---
 
@@ -87,4 +91,14 @@ Once deployed, the database initializes with:
 
 - **Build Command**: `npm run build` *(compiles Vite React frontend and generates Prisma client)*
 - **Start Command**: `npm start` *(pushes DB schema to PostgreSQL and launches Express server)*
+
+## ⚠️ Schema changes that would delete data
+If a deploy fails with `Use the --accept-data-loss flag to ignore the data loss warnings`, a code
+change removed or renamed a column or table that still holds data. The server refuses to start
+rather than delete it. To proceed:
+1. **Download a backup** first (Settings → Backup & Restore → Export).
+2. Either undo the schema change, or, if losing that data is intended, run once from your
+   computer against the Railway database:
+   `DATABASE_URL="<railway url>" npx prisma db push --accept-data-loss`
+3. Redeploy.
 - **Configuration File**: [`railway.json`](./railway.json) and [`Procfile`](./Procfile) are already pre-configured in the repository.
