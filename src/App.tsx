@@ -29,7 +29,6 @@ import { HrPayroll } from './pages/HrPayroll';
 import { Login } from './pages/Login';
 import { RepMobilePortal } from './pages/RepMobilePortal';
 import { SupplierPortal } from './pages/SupplierPortal';
-import { DistributorPortal } from './pages/DistributorPortal';
 import { BankController } from './pages/BankController';
 import { PreOrders } from './pages/PreOrders';
 import { InvoiceModal } from './components/InvoiceModal';
@@ -111,8 +110,6 @@ export const AppContent: React.FC = () => {
   if (currentUser.role === 'REP') {
     return <RepMobilePortal user={currentUser} onLogout={handleLogout} />;
   }
-
-  // 4. Agency ERP Shell (Admin & Distributor Branches with Tenant Scoping)
 
   const bottomNavItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -237,13 +234,9 @@ export const AppContent: React.FC = () => {
 
           {currentTab === 'inventory' && (
             <Inventory 
-              onNavigateToSuppliers={() => setCurrentTab('supplier-pos')} 
+              onNavigateToSuppliers={() => setCurrentTab('suppliers')} 
               currentUser={currentUser} 
             />
-          )}
-
-          {currentTab === 'supplier-pos' && (
-            <DistributorPortal user={currentUser} onLogout={handleLogout} />
           )}
 
           {currentTab === 'suppliers' && <Suppliers />}

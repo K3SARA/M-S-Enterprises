@@ -44,15 +44,7 @@ import {
   LorryStockTransfer,
   LorryStockTransferItem,
   PreOrder,
-  PreOrderItem,
-  Distributor,
-  DistributorMetrics,
-  DistributorInventoryItem,
-  DistributorInventorySummary,
-  DistributorPO,
-  StockDispatch,
-  DistributorComparisonItem,
-  DistributorNetworkSummary
+  PreOrderItem
 } from '../types';
 
 import { Capacitor } from '@capacitor/core';
@@ -531,14 +523,6 @@ export const AuthService = {
     api.get<RepTargetProgress>('/reps/my-targets', { params }).then(r => r.data)
 };
 
-export const UserService = {
-  getAll: (params?: { distributorId?: string }) =>
-    api.get<User[]>('/users', { params }).then(r => r.data),
-  create: (data: any) => api.post<User>('/users', data).then(r => r.data),
-  update: (id: string, data: any) => api.put<User>(`/users/${id}`, data).then(r => r.data),
-  delete: (id: string) => api.delete<{ success: boolean }>(`/users/${id}`).then(r => r.data)
-};
-
 export const BackupService = {
   exportData: () =>
     api.get('/backup/export').then(response => {
@@ -924,46 +908,5 @@ export const BottleService = {
       totalBottleRevenue: number;
       recentTransactions: any[];
     }>('/reports/empty-bottles').then(r => r.data),
-};
-
-export const DistributorService = {
-  list: () =>
-    api.get<{ distributors: Distributor[]; metrics: DistributorMetrics }>('/distributors').then(r => r.data),
-  getComparison: () =>
-    api.get<{
-      distributors: DistributorComparisonItem[];
-      summary: DistributorNetworkSummary;
-    }>('/distributors/comparison').then(r => r.data),
-  create: (data: {
-    name: string;
-    contactPerson?: string;
-    phone: string;
-    email?: string;
-    address?: string;
-    city?: string;
-    adminUsername?: string;
-    adminPassword?: string;
-  }) => api.post<{ distributor: Distributor; adminUser?: User }>('/distributors', data).then(r => r.data),
-  update: (id: string, data: Partial<Distributor> & { adminUsername?: string; adminPassword?: string }) =>
-    api.put<Distributor>(`/distributors/${id}`, data).then(r => r.data),
-  getInventory: (distributorId: string, search?: string) =>
-    api.get<{ items: DistributorInventoryItem[]; summary: DistributorInventorySummary }>('/distributor/inventory', {
-      params: { distributorId, search }
-    }).then(r => r.data),
-  createPO: (data: {
-    distributorId: string;
-    notes?: string;
-    items: { productId: string; quantity: number; unitPrice: number }[];
-  }) => api.post<DistributorPO>('/distributor/pos', data).then(r => r.data),
-  listPOs: (params?: { distributorId?: string; status?: string }) =>
-    api.get<DistributorPO[]>('/distributor/pos', { params }).then(r => r.data),
-  updatePOStatus: (id: string, status: string) =>
-    api.put<DistributorPO>(`/distributor/pos/${id}/status`, { status }).then(r => r.data),
-  dispatchStock: (poId: string, data: { notes?: string; items?: { productId: string; quantity: number }[]; dispatchedById?: string }) =>
-    api.post<StockDispatch>(`/supplier/pos/${poId}/dispatch`, data).then(r => r.data),
-  listDispatches: (params?: { distributorId?: string; status?: string }) =>
-    api.get<StockDispatch[]>('/distributor/dispatches', { params }).then(r => r.data),
-  receiveStock: (dispatchId: string) =>
-    api.post<{ success: boolean; message: string; dispatch: StockDispatch }>(`/distributor/dispatches/${dispatchId}/receive`).then(r => r.data)
 };
 
