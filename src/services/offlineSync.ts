@@ -608,6 +608,9 @@ export const OfflineSyncService = {
           if (!bill.payload.paperBillNumber) {
             bill.payload.paperBillNumber = bill.orderNumber;
           }
+          // The goods were already handed over, so the server saves this bill even if the
+          // credit stop or the lorry's stock count would refuse it, and flags it for an admin.
+          (bill.payload as any).offlineSync = true;
 
           if (bill.lorryId) {
             await LorryService.enterDriverBill(bill.lorryId, bill.payload);

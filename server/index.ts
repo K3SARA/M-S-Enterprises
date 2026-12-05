@@ -71,11 +71,64 @@ const PUBLIC_API_PATHS = new Set([
   '/events/version'
 ]);
 
-function isAdminOnlyRoute(method: string, p: string): boolean {
-  const under = (base: string) => p === base || p.startsWith(`${base}/`);
-  if (under('/users') || under('/backup') || under('/database')) return true;
-  if (under('/settings') && method !== 'GET') return true;
-  return false;
+// What each non-admin role may call. Admins may call everything. Anything not listed here is
+// refused, so a rep's or supplier's login cannot change products, stock, prices, payroll or
+// reports even by calling the server directly. Keep in step with the rep and supplier apps.
+const SEG = '[^/]+';
+const roleRule = (method: string, pattern: string) => ({ method, re: new RegExp(`^${pattern}$`) });
+const ROLE_ACCESS: Record<string, { method: string; re: RegExp }[]> = {
+  REP: [
+    // Reading what the rep app shows
+    roleRule('GET', '/customers'),
+    roleRule('GET', `/customers/${SEG}/pre-orders`),
+    roleRule('GET', `/customers/${SEG}/returnable-products`),
+    roleRule('GET', `/customers/${SEG}/unpaid-bills`),
+    roleRule('GET', `/customers/${SEG}/payments`),
+    roleRule('GET', '/lorries'),
+    roleRule('GET', `/lorries/${SEG}/route-status`),
+    roleRule('GET', `/lorries/${SEG}/current-loading`),
+    roleRule('GET', '/lorries/transfers'),
+    roleRule('GET', '/orders'),
+    roleRule('GET', `/orders/${SEG}`),
+    roleRule('GET', '/products'),
+    roleRule('GET', `/products/scan/${SEG}`),
+    roleRule('GET', '/rep/attendance/today'),
+    roleRule('GET', '/rep/salary-slip/current'),
+    roleRule('GET', '/reps/my-targets'),
+    roleRule('GET', '/routes'),
+    roleRule('GET', `/routes/${SEG}/optimized`),
+    roleRule('GET', '/settings'),
+    roleRule('GET', '/events/stream'),
+    // Field work: bills, collections, new customers, pre-orders, attendance, GPS, lorry swaps
+    roleRule('POST', `/lorries/${SEG}/bills`),
+    roleRule('POST', '/orders'),
+    roleRule('POST', `/customers/${SEG}/payments`),
+    roleRule('POST', `/customers/${SEG}/verify-credit-override`),
+    roleRule('POST', '/customers'),
+    roleRule('PUT', `/customers/${SEG}`),
+    roleRule('POST', '/pre-orders'),
+    roleRule('POST', '/rep/attendance/check-in'),
+    roleRule('POST', '/rep/attendance/check-out'),
+    roleRule('POST', `/lorries/${SEG}/location`),
+    roleRule('POST', '/lorries/transfer-stock')
+  ],
+  SUPPLIER: [
+    roleRule('GET', '/supplier-portal/dashboard'),
+    roleRule('GET', '/supplier-portal/suppliers'),
+    roleRule('POST', '/supplier-portal/dispatch'),
+    roleRule('GET', '/analytics/distributor-performance'),
+    roleRule('POST', '/products'),
+    roleRule('GET', '/settings'),
+    roleRule('GET', '/events/stream')
+  ]
+};
+
+function roleMayCall(role: string, method: string, p: string): boolean {
+  if (role === 'ADMIN') return true;
+  const rules = ROLE_ACCESS[role];
+  if (!rules) return false;
+  const m = method === 'HEAD' ? 'GET' : method;
+  return rules.some(r => r.method === m && r.re.test(p));
 }
 
 app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
@@ -105,8 +158,8 @@ app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
 
     req.authUser = { id: user.id, role: user.role, username: user.username, fullName: user.fullName };
 
-    if (isAdminOnlyRoute(req.method, req.path) && user.role !== 'ADMIN') {
-      return res.status(403).json({ error: 'Only an administrator can do this.', code: 'FORBIDDEN' });
+    if (!roleMayCall(user.role, req.method, req.path)) {
+      return res.status(403).json({ error: 'Your account is not allowed to do this. Ask an administrator.', code: 'FORBIDDEN' });
     }
     next();
   } catch (err) {
@@ -222,8 +275,10 @@ const defaultSettings = {
   defaultCurrency: 'LKR',
   defaultCreditLimit: 50000,
   lowStockThreshold: 10,
-  adminCreditPasscode: '8888',
-  maxCreditDays: 30
+  adminCreditPasscode: '',
+  maxCreditDays: 30,
+  // Extra discount (in %) a rep may give on top of the customer's own discount, without an admin override
+  maxRepExtraDiscountPercent: 0
 };
 
 function getSettings() {
@@ -375,17 +430,33 @@ function computeCustomerCreditRisk(
 }
 
 // Passcode verification helper: checks master PIN (default 8888) or any active ADMIN user password
-async function verifyAdminCreditPasscode(passcode: string | undefined): Promise<{ authorized: boolean; authorizedBy?: string; name?: string }> {
+// The factory PIN is public knowledge (it is printed in the app), so it never authorises anything.
+const FACTORY_MASTER_PIN = '8888';
+
+// Checks an admin override (credit stop, price limits). Accepts the master PIN set in Settings
+// or any active admin's password. Wrong guesses are limited per user (rateKey), like logins, so
+// a short PIN cannot be found by trying numbers.
+async function verifyAdminCreditPasscode(
+  passcode: string | undefined,
+  rateKey?: string
+): Promise<{ authorized: boolean; authorizedBy?: string; name?: string; lockedSeconds?: number }> {
   if (!passcode || typeof passcode !== 'string') {
     return { authorized: false };
   }
   const clean = passcode.trim();
   if (!clean) return { authorized: false };
 
-  const settings = getSettings();
-  const masterPin = String(settings.adminCreditPasscode || '8888').trim();
+  const limiterKey = rateKey ? `override:${rateKey}` : null;
+  if (limiterKey) {
+    const locked = loginLockedFor(limiterKey);
+    if (locked > 0) return { authorized: false, lockedSeconds: Math.ceil(locked / 1000) };
+  }
 
-  if (clean === masterPin) {
+  const settings = getSettings();
+  const masterPin = String(settings.adminCreditPasscode || '').trim();
+
+  if (masterPin && masterPin !== FACTORY_MASTER_PIN && clean === masterPin) {
+    if (limiterKey) clearLoginFailures(limiterKey);
     return { authorized: true, authorizedBy: 'MASTER_PIN', name: 'Master PIN Override' };
   }
 
@@ -396,10 +467,12 @@ async function verifyAdminCreditPasscode(passcode: string | undefined): Promise<
   });
   for (const adminUser of admins) {
     if (await verifyPassword(clean, adminUser.password)) {
+      if (limiterKey) clearLoginFailures(limiterKey);
       return { authorized: true, authorizedBy: 'ADMIN_USER', name: adminUser.fullName || adminUser.username };
     }
   }
 
+  if (limiterKey) recordLoginFailure(limiterKey);
   return { authorized: false };
 }
 
@@ -442,6 +515,161 @@ async function nextSequenceNumber(
     }
   }
   return `${prefix}${String(maxSeq + 1).padStart(width, '0')}`;
+}
+
+// Selling limits for staff who are not admins. Returns a plain-language list of what breaks them:
+//  - a price below the list price (or the quantity-break price for that quantity)
+//  - more free units than the product's promotion gives
+//  - a total discount above the customer's own discount plus the extra allowed in Settings
+//  - a return credited above the list price
+// Admins are not limited. A limit can be passed with an admin override PIN.
+async function findPricingViolations(
+  client: any,
+  opts: {
+    customer: { discountPercentage?: number | null };
+    items: { productId: string; quantity: number; freeQuantity: number; unitPrice: number }[];
+    returns: { productId: string; unitPrice: number }[];
+    gross: number;
+    totalDiscount: number;
+  }
+): Promise<string[]> {
+  const ids = Array.from(new Set([...opts.items.map(i => i.productId), ...opts.returns.map(r => r.productId)]));
+  if (ids.length === 0) return [];
+  const products = await client.product.findMany({ where: { id: { in: ids } }, include: { priceTiers: true } });
+  const byId = new Map<string, any>(products.map((p: any) => [p.id, p]));
+  const problems: string[] = [];
+
+  for (const item of opts.items) {
+    const p = byId.get(item.productId);
+    if (!p) continue;
+    let listPrice = Number(p.unitPrice) || 0;
+    const tiers = [...(p.priceTiers || [])].sort((a: any, b: any) => b.minQty - a.minQty);
+    const tier = tiers.find((t: any) => item.quantity >= t.minQty);
+    if (tier) listPrice = Number(tier.unitPrice) || listPrice;
+    if (item.quantity > 0 && item.unitPrice < listPrice - 0.005) {
+      problems.push(`"${p.name}" at Rs. ${item.unitPrice.toFixed(2)} (price is Rs. ${listPrice.toFixed(2)})`);
+    }
+    const buy = p.freeRatioBuy || 0;
+    const get = p.freeRatioGet || 0;
+    const allowedFree = buy > 0 && get > 0 ? Math.floor(item.quantity / buy) * get : 0;
+    if (item.freeQuantity > allowedFree) {
+      problems.push(`${item.freeQuantity} free "${p.name}" (promotion gives ${allowedFree})`);
+    }
+  }
+
+  const settings = getSettings();
+  const extra = Number(settings.maxRepExtraDiscountPercent) || 0;
+  const allowedPercent = Math.max(0, (Number(opts.customer.discountPercentage) || 0) + extra);
+  const allowedDiscount = round2((opts.gross * allowedPercent) / 100);
+  if (opts.totalDiscount > allowedDiscount + 0.01) {
+    const givenPercent = opts.gross > 0 ? (opts.totalDiscount / opts.gross) * 100 : 0;
+    problems.push(`discount of Rs. ${opts.totalDiscount.toFixed(2)} (${givenPercent.toFixed(1)}%; allowed ${allowedPercent}%)`);
+  }
+
+  for (const r of opts.returns) {
+    const p = byId.get(r.productId);
+    if (p && r.unitPrice > (Number(p.unitPrice) || 0) + 0.005) {
+      problems.push(`return of "${p.name}" credited at Rs. ${r.unitPrice.toFixed(2)} (price is Rs. ${Number(p.unitPrice).toFixed(2)})`);
+    }
+  }
+  return problems;
+}
+
+// Applies the selling limits to a bill made by someone who is not an admin. Offline bills are
+// saved and flagged (the goods were already handed over); others need an admin override PIN.
+async function enforcePricingLimits(
+  client: any,
+  req: Request,
+  opts: Parameters<typeof findPricingViolations>[1] & { isOfflineSync: boolean; reviewReasons: string[] }
+): Promise<string | null> {
+  if (req.authUser?.role === 'ADMIN') return null;
+  const problems = await findPricingViolations(client, opts);
+  if (problems.length === 0) return null;
+  if (opts.isOfflineSync) {
+    opts.reviewReasons.push(`outside selling limits: ${problems.join('; ')}`);
+    return null;
+  }
+  const auth = await verifyAdminCreditPasscode(req.body.adminOverridePasscode, req.authUser?.id);
+  if (auth.authorized) {
+    return `[Price override authorized by ${auth.name}: ${problems.join('; ')}]`;
+  }
+  if (auth.lockedSeconds) {
+    throw new Error(`PRICE CHECK: Too many wrong PIN attempts. Try again in ${Math.ceil(auth.lockedSeconds / 60)} minute(s).`);
+  }
+  throw new Error(`PRICE CHECK: This bill is outside the selling limits: ${problems.join('; ')}. An admin PIN is needed to approve it, or bill at the normal price.`);
+}
+
+// Marks an offline bill that was saved despite a problem; see /api/orders/needs-review
+const NEEDS_REVIEW_TAG = '[NEEDS REVIEW:';
+
+// Money is kept to whole cents. Without this, percentage discounts leave fractions such as
+// Rs 0.004 unpaid on a bill the customer paid in full, and that bill later trips the credit stop.
+function round2(value: number): number {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+// Payment status and remaining balance for a bill, ignoring sub-cent differences.
+function billPaymentState(netTotal: number, paidAmount: number): { balance: number; status: 'PAID' | 'PARTIAL' | 'UNPAID' } {
+  const balance = Math.max(0, round2(netTotal - paidAmount));
+  if (balance < 0.01) return { balance: 0, status: 'PAID' };
+  return { balance, status: paidAmount > 0 ? 'PARTIAL' : 'UNPAID' };
+}
+
+// What is still owed on a bill (balanceAmount, or netTotal - paid on older rows).
+function billDue(order: { balanceAmount: number; netTotal: number; paidAmount: number | null }): number {
+  const due = order.balanceAmount > 0 ? order.balanceAmount : Math.max(0, order.netTotal - (order.paidAmount || 0));
+  return round2(due) < 0.01 ? 0 : round2(due);
+}
+
+// A fingerprint of a bill's sold lines, used to tell a re-sent copy of the same bill
+// apart from a different bill that happens to reuse a paper bill number.
+// Returned lines count too, so two bills with the same sales but different returns differ.
+function billItemsSignature(items: any[] | undefined, returns?: any[]): string {
+  const sold = (Array.isArray(items) ? items : [])
+    .map((i: any) => ({
+      productId: String(i.productId),
+      qty: parseInt(i.quantity, 10) || 0,
+      free: parseInt(i.freeQuantity, 10) || 0
+    }))
+    .filter(i => i.qty > 0 || i.free > 0)
+    .map(i => `${i.productId}:${i.qty}:${i.free}`)
+    .sort()
+    .join('|');
+  const back = (Array.isArray(returns) ? returns : [])
+    .map((r: any) => ({
+      productId: String(r.productId),
+      qty: parseInt(r.quantity, 10) || 0,
+      type: r.returnType === 'RESALE' ? 'R' : 'D'
+    }))
+    .filter(r => r.qty > 0)
+    .map(r => `${r.productId}:${r.qty}:${r.type}`)
+    .sort()
+    .join('|');
+  return back ? `${sold}#${back}` : sold;
+}
+
+// Finds an earlier copy of the same bill: same paper bill number, customer, lorry (or counter)
+// and the same sold lines. A paper bill number on its own is not unique: books restart and
+// several reps use the same numbers, so it must never hide a different bill.
+async function findDuplicateBill(
+  client: any,
+  opts: { paperBillNumber: string; customerId: string | null; lorryId: string | null; items: any[] | undefined; returnItems?: any[] },
+  include: any
+) {
+  const candidates = await client.order.findMany({
+    where: {
+      paperBillNumber: opts.paperBillNumber,
+      lorryId: opts.lorryId,
+      ...(opts.customerId ? { customerId: opts.customerId } : {}),
+      status: { not: 'CANCELLED' }
+    },
+    include: { ...include, items: include.items || true, returns: include.returns || true },
+    orderBy: { createdAt: 'desc' }
+  });
+  const wanted = billItemsSignature(opts.items, opts.returnItems);
+  return candidates.find((o: any) => billItemsSignature(o.items, o.returns) === wanted) || null;
 }
 
 async function generateNextEmployeeNumber(): Promise<string> {
@@ -1366,153 +1594,118 @@ app.get('/api/reps/my-targets', async (req: Request, res: Response) => {
 // 0.1B SALES REP FIELD ATTENDANCE & AUTOMATIC PAYROLL
 // ========================================================
 
-// Helper to find or link Employee for a Sales Rep user
-async function getOrLinkRepEmployee(userId?: string, lorryId?: string) {
-  let employee: any = null;
-
-  if (userId) {
-    employee = await prisma.employee.findFirst({
-      where: { userId }
-    });
-  }
-
-  if (!employee && lorryId) {
-    employee = await prisma.employee.findFirst({
-      where: { lorryId }
-    });
-  }
-
-  if (!employee && userId) {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (user) {
-      employee = await prisma.employee.findFirst({
-        where: {
-          fullName: { contains: user.fullName }
-        }
+// Finds the HR employee record for a sales rep user.
+// Only a definite match counts: the employee linked to this user, the non-driver employee
+// assigned to this lorry, or an unlinked employee with exactly the user's full name.
+// It never falls back to "any sales rep" and never invents an employee, because attendance
+// marked on the wrong person, or on a made-up one, flows straight into payroll.
+// With allowSync, a rep who has no HR record yet gets one from the staff sync (the same
+// record the HR screen creates for every rep user), and the lookup is retried.
+async function getOrLinkRepEmployee(userId?: string, lorryId?: string, opts: { allowSync?: boolean } = {}): Promise<any> {
+  const find = async () => {
+    if (userId) {
+      const byUser = await prisma.employee.findFirst({ where: { userId } });
+      if (byUser) return byUser;
+    }
+    if (lorryId) {
+      const byLorry = await prisma.employee.findFirst({
+        where: { lorryId, NOT: { designation: { contains: 'Driver' } }, status: 'ACTIVE' }
       });
+      if (byLorry) return byLorry;
+    }
+    if (userId) {
+      const user = await prisma.user.findUnique({ where: { id: userId } });
+      if (user && user.fullName?.trim()) {
+        const byName = await prisma.employee.findFirst({
+          where: { userId: null, fullName: user.fullName.trim() }
+        });
+        if (byName) {
+          return prisma.employee.update({
+            where: { id: byName.id },
+            data: { userId: user.id, lorryId: user.lorryId || byName.lorryId }
+          });
+        }
+      }
+    }
+    return null;
+  };
 
-      if (employee) {
-        employee = await prisma.employee.update({
-          where: { id: employee.id },
+  let employee = await find();
+  if (!employee && opts.allowSync) {
+    await syncFleetAndRepsToEmployees();
+    employee = await find();
+  }
+  return employee;
+}
+
+// Finds the HR employee record for a lorry's driver: the driver assigned to this lorry,
+// or a driver with exactly the lorry's driver name. Never "any driver", never invented.
+async function getOrLinkDriverEmployee(lorryId?: string, opts: { allowSync?: boolean } = {}): Promise<any> {
+  if (!lorryId) return null;
+  const find = async () => {
+    const lorry = await prisma.lorry.findUnique({ where: { id: lorryId } });
+    if (!lorry) return null;
+    const byLorry = await prisma.employee.findFirst({
+      where: { lorryId: lorry.id, designation: { contains: 'Driver' }, status: 'ACTIVE' }
+    });
+    if (byLorry) return byLorry;
+    if (lorry.driverName?.trim()) {
+      const byName = await prisma.employee.findFirst({
+        where: { fullName: lorry.driverName.trim(), designation: { contains: 'Driver' }, status: 'ACTIVE' }
+      });
+      if (byName) {
+        return prisma.employee.update({ where: { id: byName.id }, data: { lorryId: lorry.id } });
+      }
+    }
+    return null;
+  };
+
+  let employee = await find();
+  if (!employee && opts.allowSync) {
+    await syncFleetAndRepsToEmployees();
+    employee = await find();
+  }
+  return employee;
+}
+
+// Marks the rep and the driver present for today when a bill is entered.
+// Runs after the bill is saved, outside its database transaction, so a problem here can
+// never block or slow a sale. Employees are only matched, never guessed or created.
+async function autoMarkFieldStaffPresent(userId: string | undefined, lorryId: string | undefined, orderNumber: string) {
+  try {
+    const { startOfDay, endOfDay, timeStr } = getSriLankaNow();
+    const staff = [
+      await getOrLinkRepEmployee(userId, lorryId),
+      await getOrLinkDriverEmployee(lorryId)
+    ];
+    const seen = new Set<string>();
+    for (const emp of staff) {
+      if (!emp || seen.has(emp.id)) continue;
+      seen.add(emp.id);
+      const existing = await prisma.attendance.findFirst({
+        where: { employeeId: emp.id, date: { gte: startOfDay, lte: endOfDay } }
+      });
+      if (existing && existing.checkInTime) continue;
+      if (existing) {
+        await prisma.attendance.update({
+          where: { id: existing.id },
+          data: { status: 'PRESENT', checkInTime: timeStr }
+        });
+      } else {
+        await prisma.attendance.create({
           data: {
-            userId: user.id,
-            lorryId: user.lorryId || employee.lorryId
+            employeeId: emp.id,
+            date: startOfDay,
+            status: 'PRESENT',
+            checkInTime: timeStr,
+            notes: `Auto-verified PRESENT via bill #${orderNumber}`
           }
         });
       }
     }
+  } catch (err) {
+    console.warn('[HR Attendance Auto-Verification Warning]', err);
   }
-
-  // Fallback: search any active sales rep employee
-  if (!employee) {
-    employee = await prisma.employee.findFirst({
-      where: {
-        designation: { contains: 'Sales' },
-        status: 'ACTIVE'
-      }
-    });
-  }
-
-  // If still none exists, auto-create an Employee for the Rep
-  if (!employee) {
-    let repName = 'Sales Rep';
-    let assignedLorryId = lorryId || null;
-    if (userId) {
-      const u = await prisma.user.findUnique({ where: { id: userId } });
-      if (u) {
-        repName = u.fullName;
-        if (!assignedLorryId) assignedLorryId = u.lorryId;
-      }
-    }
-
-    const empNum = await nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'EMP-', 3);
-
-    employee = await prisma.employee.create({
-      data: {
-        employeeNumber: empNum,
-        fullName: repName,
-        phone: '0771234567',
-        designation: 'Sales Rep',
-        department: 'SALES_FLEET',
-        employmentType: 'FULL_TIME',
-        basicSalary: 45000,
-        otHourlyRate: 350,
-        commissionRate: 1.5,
-        allowances: 5000,
-        userId: userId || null,
-        lorryId: assignedLorryId,
-        status: 'ACTIVE'
-      }
-    });
-  }
-
-  return employee;
-}
-
-// Helper: Ensure a Lorry Driver has a corresponding active Employee record
-async function getOrLinkDriverEmployee(lorryId?: string): Promise<any> {
-  if (!lorryId) return null;
-  const lorry = await prisma.lorry.findUnique({ where: { id: lorryId } });
-  if (!lorry) return null;
-
-  // 1. Search existing employee by lorryId and Driver designation
-  let driverEmployee = await prisma.employee.findFirst({
-    where: {
-      lorryId: lorry.id,
-      designation: { contains: 'Driver' },
-      status: 'ACTIVE'
-    }
-  });
-
-  // 2. Search existing employee by driver name
-  if (!driverEmployee && lorry.driverName) {
-    driverEmployee = await prisma.employee.findFirst({
-      where: {
-        fullName: { contains: lorry.driverName },
-        designation: { contains: 'Driver' },
-        status: 'ACTIVE'
-      }
-    });
-    if (driverEmployee) {
-      driverEmployee = await prisma.employee.update({
-        where: { id: driverEmployee.id },
-        data: { lorryId: lorry.id }
-      });
-    }
-  }
-
-  // 3. Fallback: search any driver employee
-  if (!driverEmployee) {
-    driverEmployee = await prisma.employee.findFirst({
-      where: {
-        designation: { contains: 'Driver' },
-        status: 'ACTIVE'
-      }
-    });
-  }
-
-  // 4. Auto-create Driver Employee if still none exists
-  if (!driverEmployee) {
-    const empNum = await nextSequenceNumber(prisma, 'employee', 'employeeNumber', 'DRV-', 3);
-    driverEmployee = await prisma.employee.create({
-      data: {
-        employeeNumber: empNum,
-        fullName: lorry.driverName || 'Lorry Driver',
-        phone: lorry.driverPhone || '0771234567',
-        designation: 'Lorry Driver',
-        department: 'SALES_FLEET',
-        employmentType: 'FULL_TIME',
-        basicSalary: 40000,
-        otHourlyRate: 300,
-        commissionRate: 0,
-        allowances: 4000,
-        lorryId: lorry.id,
-        status: 'ACTIVE'
-      }
-    });
-  }
-
-  return driverEmployee;
 }
 
 /**
@@ -1544,7 +1737,10 @@ function getSriLankaNow() {
 app.get('/api/rep/attendance/today', async (req: Request, res: Response) => {
   try {
     const { userId, lorryId } = req.query;
-    const employee = await getOrLinkRepEmployee(userId as string, lorryId as string);
+    const employee = await getOrLinkRepEmployee(userId as string, lorryId as string, { allowSync: true });
+    if (!employee) {
+      return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
+    }
 
     const { startOfDay, endOfDay } = getSriLankaNow();
 
@@ -1601,7 +1797,10 @@ app.get('/api/rep/attendance/today', async (req: Request, res: Response) => {
 app.post('/api/rep/attendance/check-in', async (req: Request, res: Response) => {
   try {
     const { userId, lorryId, latitude, longitude, notes } = req.body;
-    const employee = await getOrLinkRepEmployee(userId, lorryId);
+    const employee = await getOrLinkRepEmployee(userId, lorryId, { allowSync: true });
+    if (!employee) {
+      return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
+    }
 
     const { startOfDay, endOfDay, timeStr: checkInTime } = getSriLankaNow();
 
@@ -1707,7 +1906,10 @@ app.post('/api/rep/attendance/check-in', async (req: Request, res: Response) => 
 app.post('/api/rep/attendance/check-out', async (req: Request, res: Response) => {
   try {
     const { userId, lorryId, latitude, longitude, notes } = req.body;
-    const employee = await getOrLinkRepEmployee(userId, lorryId);
+    const employee = await getOrLinkRepEmployee(userId, lorryId, { allowSync: true });
+    if (!employee) {
+      return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
+    }
 
     const { startOfDay, endOfDay, timeStr: checkOutTime } = getSriLankaNow();
 
@@ -1807,9 +2009,12 @@ app.get('/api/rep/salary-slip/current', async (req: Request, res: Response) => {
     const { userId, lorryId, month: qMonth, year: qYear, role } = req.query;
     let employee: any;
     if (role === 'DRIVER') {
-      employee = await getOrLinkDriverEmployee(lorryId as string);
+      employee = await getOrLinkDriverEmployee(lorryId as string, { allowSync: true });
     } else {
-      employee = await getOrLinkRepEmployee(userId as string, lorryId as string);
+      employee = await getOrLinkRepEmployee(userId as string, lorryId as string, { allowSync: true });
+    }
+    if (!employee) {
+      return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
     }
 
     const now = new Date();
@@ -4733,11 +4938,32 @@ app.get('/api/map/fleet', async (req: Request, res: Response) => {
 app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
   const { id: lorryId } = req.params;
   const { items, notes } = req.body;
-  // items: [{ productId: string, quantity: number }]
+  // items: [{ productId: string, quantity: number, freeQuantity?: number }]
 
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'At least one item is required for morning lorry loading.' });
   }
+
+  // Merge repeated product lines into one line per product
+  const lines = new Map<string, { qty: number; freeQty: number }>();
+  for (const item of items) {
+    const qty = Math.max(0, parseInt(item.quantity, 10) || 0);
+    const freeQty = Math.max(0, parseInt(item.freeQuantity, 10) || 0);
+    if (qty <= 0 && freeQty <= 0) continue;
+    const cur = lines.get(item.productId) || { qty: 0, freeQty: 0 };
+    lines.set(item.productId, { qty: cur.qty + qty, freeQty: cur.freeQty + freeQty });
+  }
+  if (lines.size === 0) {
+    return res.status(400).json({ error: 'All loading quantities are zero.' });
+  }
+  const incomingSignature = billItemsSignature(
+    Array.from(lines.entries()).map(([productId, l]) => ({ productId, quantity: l.qty, freeQuantity: l.freeQty }))
+  );
+
+  const sheetInclude = {
+    lorry: { include: { route: true } },
+    items: { include: { product: true } }
+  };
 
   try {
     const loadingSession = await prisma.$transaction(async (tx) => {
@@ -4746,49 +4972,91 @@ app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
         include: { route: true }
       });
 
-      // Generate Loading Number (e.g. LOAD-20261030-001)
+      // One open day sheet per lorry. A sheet left open from an earlier day must be settled
+      // first: otherwise that day's settlement would reset the lorry's stock and wipe out the
+      // new load. A second load on the same day (a top-up) is added to that day's sheet.
+      const openSheet = await tx.lorryLoading.findFirst({
+        where: { lorryId, status: { in: ['LOADED', 'IN_TRANSIT'] } },
+        orderBy: { date: 'desc' }
+      });
       const todayStr = businessDateStr();
-      const loadingNumber = await nextSequenceNumber(tx, 'lorryLoading', 'loadingNumber', `LOAD-${todayStr}-`, 3);
+      if (openSheet && businessDateStr(openSheet.date) !== todayStr) {
+        const d = businessDateStr(openSheet.date);
+        throw new Error(
+          `Lorry ${lorry.vehicleNumber} still has an open day sheet ${openSheet.loadingNumber} from ` +
+          `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}. Complete its day-end settlement first, then load the lorry.`
+        );
+      }
 
-      // Check warehouse stock availability
-      for (const item of items) {
-        const qty = parseInt(item.quantity, 10) || 0;
-        const freeQty = parseInt(item.freeQuantity, 10) || 0;
-        if (qty <= 0 && freeQty <= 0) continue;
-
-        const product = await tx.product.findUniqueOrThrow({ where: { id: item.productId } });
-        if (qty > 0 && product.currentStock < qty) {
-          throw new Error(`Insufficient warehouse regular stock for "${product.name}". Available: ${product.currentStock} ${product.unit}, requested: ${qty}`);
-        }
-        if (freeQty > 0 && product.freeStock < freeQty) {
-          throw new Error(`Insufficient warehouse free issue stock for "${product.name}". Available: ${product.freeStock} ${product.unit}, requested: ${freeQty}`);
+      // The same load sent twice (double tap, retry on a weak connection) within two minutes
+      // is recognised from what was just loaded onto this sheet, and is not loaded again.
+      if (openSheet) {
+        const recent = await tx.stockMovement.findMany({
+          where: {
+            type: 'LORRY_LOAD',
+            referenceId: openSheet.loadingNumber,
+            createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) }
+          }
+        });
+        if (recent.length > 0) {
+          // Compare with the latest load only: the newest rows, as many as this load would write
+          const rowsThisLoadWrites = Array.from(lines.values()).reduce((n, l) => n + (l.qty > 0 ? 1 : 0) + (l.freeQty > 0 ? 1 : 0), 0);
+          const lastBatch = [...recent]
+            .sort((x, y) => new Date(y.createdAt).getTime() - new Date(x.createdAt).getTime())
+            .slice(0, rowsThisLoadWrites);
+          const recentLines = new Map<string, { quantity: number; freeQuantity: number }>();
+          for (const m of lastBatch) {
+            const cur = recentLines.get(m.productId) || { quantity: 0, freeQuantity: 0 };
+            if (m.isFreeIssue) cur.freeQuantity += -m.quantity; else cur.quantity += -m.quantity;
+            recentLines.set(m.productId, cur);
+          }
+          const recentSignature = billItemsSignature(
+            Array.from(recentLines.entries()).map(([productId, l]) => ({ productId, ...l }))
+          );
+          if (recentSignature === incomingSignature) {
+            console.log(`[Idempotency] Same load for lorry ${lorry.vehicleNumber} within 2 minutes; not loading again.`);
+            return tx.lorryLoading.findUniqueOrThrow({ where: { id: openSheet.id }, include: sheetInclude });
+          }
         }
       }
 
-      // Create LorryLoading sheet
-      const newLoading = await tx.lorryLoading.create({
-        data: {
-          loadingNumber,
-          lorryId,
-          routeId: lorry.routeId,
-          status: 'LOADED',
-          notes: notes?.trim() || `Morning dispatch for route ${lorry.route?.name || 'Assigned Route'}`
+      // Check warehouse stock availability
+      for (const [productId, l] of lines) {
+        const product = await tx.product.findUniqueOrThrow({ where: { id: productId } });
+        if (l.qty > 0 && product.currentStock < l.qty) {
+          throw new Error(`Insufficient warehouse regular stock for "${product.name}". Available: ${product.currentStock} ${product.unit}, requested: ${l.qty}`);
         }
-      });
+        if (l.freeQty > 0 && product.freeStock < l.freeQty) {
+          throw new Error(`Insufficient warehouse free issue stock for "${product.name}". Available: ${product.freeStock} ${product.unit}, requested: ${l.freeQty}`);
+        }
+      }
+
+      // Today's open sheet (top-up), or a new one (e.g. LOAD-20261030-001)
+      const sheet = openSheet
+        ? await tx.lorryLoading.findUniqueOrThrow({ where: { id: openSheet.id }, include: { items: true } })
+        : await tx.lorryLoading.create({
+            data: {
+              loadingNumber: await nextSequenceNumber(tx, 'lorryLoading', 'loadingNumber', `LOAD-${todayStr}-`, 3),
+              lorryId,
+              routeId: lorry.routeId,
+              status: 'LOADED',
+              notes: notes?.trim() || `Morning dispatch for route ${lorry.route?.name || 'Assigned Route'}`
+            },
+            include: { items: true }
+          });
+      const loadingNumber = sheet.loadingNumber;
+      const isTopUp = Boolean(openSheet);
 
       let totalLoadedUnits = 0;
 
       // Transfer stock from warehouse to lorry
-      for (const item of items) {
-        const qty = parseInt(item.quantity, 10) || 0;
-        const freeQty = parseInt(item.freeQuantity, 10) || 0;
-        if (qty <= 0 && freeQty <= 0) continue;
-
-        totalLoadedUnits += (qty + freeQty);
+      for (const [productId, l] of lines) {
+        const { qty, freeQty } = l;
+        totalLoadedUnits += qty + freeQty;
 
         // 1. Deduct Warehouse Stock
         await tx.product.update({
-          where: { id: item.productId },
+          where: { id: productId },
           data: {
             currentStock: qty > 0 ? { decrement: qty } : undefined,
             freeStock: freeQty > 0 ? { decrement: freeQty } : undefined
@@ -4799,12 +5067,12 @@ app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
         if (qty > 0) {
           await tx.stockMovement.create({
             data: {
-              productId: item.productId,
+              productId,
               type: 'LORRY_LOAD',
               quantity: -qty,
               isFreeIssue: false,
               referenceId: loadingNumber,
-              notes: `Loaded into Lorry ${lorry.vehicleNumber} (${lorry.driverName})`
+              notes: `${isTopUp ? 'Top-up loaded' : 'Loaded'} into Lorry ${lorry.vehicleNumber} (${lorry.driverName})`
             }
           });
         }
@@ -4812,60 +5080,58 @@ app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
         if (freeQty > 0) {
           await tx.stockMovement.create({
             data: {
-              productId: item.productId,
+              productId,
               type: 'LORRY_LOAD',
               quantity: -freeQty,
               isFreeIssue: true,
               referenceId: loadingNumber,
-              notes: `Free issue stock loaded into Lorry ${lorry.vehicleNumber} (${lorry.driverName})`
+              notes: `Free issue stock ${isTopUp ? 'top-up ' : ''}loaded into Lorry ${lorry.vehicleNumber} (${lorry.driverName})`
             }
           });
         }
 
         // 3. Increment Lorry Floating Stock
         await tx.lorryStock.upsert({
-          where: {
-            lorryId_productId: {
-              lorryId,
-              productId: item.productId
-            }
-          },
+          where: { lorryId_productId: { lorryId, productId } },
           update: {
             quantity: { increment: qty },
             freeQuantity: { increment: freeQty }
           },
-          create: {
-            lorryId,
-            productId: item.productId,
-            quantity: qty,
-            freeQuantity: freeQty
-          }
+          create: { lorryId, productId, quantity: qty, freeQuantity: freeQty }
         });
 
-        // 4. Record Loading Item
-        await tx.lorryLoadingItem.create({
-          data: {
-            loadingId: newLoading.id,
-            productId: item.productId,
-            loadedQty: qty,
-            loadedFreeQty: freeQty,
-            soldQty: 0,
-            freeQty: 0,
-            returnedQty: 0,
-            returnedFreeQty: 0,
-            discrepancyQty: 0
-          }
-        });
+        // 4. Record on the day sheet
+        const existingLine = sheet.items.find(li => li.productId === productId);
+        if (existingLine) {
+          await tx.lorryLoadingItem.update({
+            where: { id: existingLine.id },
+            data: {
+              loadedQty: { increment: qty },
+              loadedFreeQty: { increment: freeQty }
+            }
+          });
+        } else {
+          await tx.lorryLoadingItem.create({
+            data: {
+              loadingId: sheet.id,
+              productId,
+              loadedQty: qty,
+              loadedFreeQty: freeQty,
+              soldQty: 0,
+              freeQty: 0,
+              returnedQty: 0,
+              returnedFreeQty: 0,
+              discrepancyQty: 0
+            }
+          });
+        }
       }
 
       // Update total units count
       return await tx.lorryLoading.update({
-        where: { id: newLoading.id },
-        data: { totalLoadedItems: totalLoadedUnits },
-        include: {
-          lorry: { include: { route: true } },
-          items: { include: { product: true } }
-        }
+        where: { id: sheet.id },
+        data: { totalLoadedItems: { increment: totalLoadedUnits } },
+        include: sheetInclude
       });
     });
 
@@ -5000,7 +5266,9 @@ app.post('/api/lorries/:id/unload', async (req: Request, res: Response) => {
             await tx.lorryLoadingItem.update({
               where: { id: loadingItem.id },
               data: {
-                loadedQty: Math.max(0, loadingItem.loadedQty - qty),
+                // Not clamped at 0: unloading customer returns collected on the trip can take
+                // this below the morning load, and settlement adds those returns back in
+                loadedQty: loadingItem.loadedQty - qty,
                 loadedFreeQty: Math.max(0, (loadingItem.loadedFreeQty || 0) - freeQty)
               }
             });
@@ -5048,11 +5316,37 @@ app.get('/api/lorries/:id/current-loading', async (req: Request, res: Response) 
       }
     });
 
-    res.json(activeLoading || null);
+    if (!activeLoading) return res.json(null);
+
+    // Good returns collected from customers during this trip are on the lorry too
+    const collected = await goodReturnsCollectedOnTrip(prisma, activeLoading);
+    res.json({
+      ...activeLoading,
+      items: activeLoading.items.map(item => ({ ...item, customerReturnQty: collected.get(item.productId) || 0 }))
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
+
+// Good-condition customer returns collected by a lorry during one trip (loading sheet),
+// per product. These goods ride back on the lorry and are counted at settlement.
+async function goodReturnsCollectedOnTrip(client: any, loading: { lorryId: string; date: Date; settledAt?: Date | null }): Promise<Map<string, number>> {
+  const rows: { productId: string; quantity: number }[] = await client.orderReturn.findMany({
+    where: {
+      returnType: 'RESALE',
+      order: {
+        lorryId: loading.lorryId,
+        status: { not: 'CANCELLED' },
+        createdAt: { gte: loading.date, ...(loading.settledAt ? { lte: loading.settledAt } : {}) }
+      }
+    },
+    select: { productId: true, quantity: true }
+  });
+  const totals = new Map<string, number>();
+  for (const r of rows) totals.set(r.productId, (totals.get(r.productId) || 0) + (r.quantity || 0));
+  return totals;
+}
 
 // ========================================================
 // EMPTY BOTTLE EXCHANGE & FEE CALCULATION HELPERS
@@ -5179,23 +5473,19 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Customer and at least one bill item or return item are required.' });
   }
 
-  // 1. Idempotency Check by paperBillNumber (client unique bill reference / offline sync id)
+  // 1. Idempotency Check: the same bill sent again (offline sync retry, double tap) has the same
+  // paper bill number, customer, lorry and sold lines. A reused paper bill number on a
+  // different bill is a new sale and must be saved.
   const cleanPaperBill = typeof paperBillNumber === 'string' && paperBillNumber.trim().length > 0 ? paperBillNumber.trim() : null;
+  const lorryBillInclude = {
+    customer: true,
+    lorry: true,
+    items: { include: { product: true } },
+    returns: { include: { product: true } }
+  };
   if (cleanPaperBill) {
     try {
-      const existingOrder = await prisma.order.findFirst({
-        where: {
-          paperBillNumber: cleanPaperBill,
-          lorryId,
-          status: { not: 'CANCELLED' }
-        },
-        include: {
-          customer: true,
-          lorry: true,
-          items: { include: { product: true } },
-          returns: { include: { product: true } }
-        }
-      });
+      const existingOrder = await findDuplicateBill(prisma, { paperBillNumber: cleanPaperBill, customerId, lorryId, items, returnItems }, lorryBillInclude);
       if (existingOrder) {
         console.log(`[Idempotency] Bill with paperBillNumber "${cleanPaperBill}" already exists (${existingOrder.orderNumber}). Returning existing order.`);
         return res.json(existingOrder);
@@ -5225,9 +5515,10 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
     });
 
     if (recentOrders.length > 0) {
-      const incomingItemCount = Array.isArray(items) ? items.length : 0;
+      const incomingSignature = billItemsSignature(items, returnItems);
       for (const ro of recentOrders) {
-        if (ro.items.length === incomingItemCount) {
+        // Only an identical bill (same products and quantities) counts as a duplicate
+        if (billItemsSignature(ro.items, ro.returns) === incomingSignature) {
           console.log(`[Idempotency] Rapid duplicate bill detected within 20s for customer ${customerId} on lorry ${lorryId}. Returning existing order ${ro.orderNumber}.`);
           return res.json(ro);
         }
@@ -5238,22 +5529,12 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
   }
 
   try {
+    const isOfflineSync = req.body.offlineSync === true;
+    const reviewReasons: string[] = [];
     const orderResult = await prisma.$transaction(async (tx) => {
       // Internal transaction idempotency safeguard
       if (cleanPaperBill) {
-        const existingInTx = await tx.order.findFirst({
-          where: {
-            paperBillNumber: cleanPaperBill,
-            lorryId,
-            status: { not: 'CANCELLED' }
-          },
-          include: {
-            customer: true,
-            lorry: true,
-            items: { include: { product: true } },
-            returns: { include: { product: true } }
-          }
-        });
+        const existingInTx = await findDuplicateBill(tx, { paperBillNumber: cleanPaperBill, customerId, lorryId, items, returnItems }, lorryBillInclude);
         if (existingInTx) {
           console.log(`[Idempotency TX] Existing order found: ${existingInTx.orderNumber}`);
           return existingInTx;
@@ -5282,7 +5563,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
       const orderItemsToCreate = [];
 
       // Validate Lorry floating inventory
-      for (const item of items) {
+      for (const item of (Array.isArray(items) ? items : [])) {
         const qty = parseInt(item.quantity, 10) || 0;
         const freeQty = parseInt(item.freeQuantity, 10) || 0;
         if (qty <= 0 && freeQty <= 0) continue;
@@ -5305,9 +5586,11 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
         const totalAvailable = availableRegular + availableFree;
 
         if (totalAvailable < totalNeeded) {
-          throw new Error(
-            `Insufficient stock on Lorry ${lorry.vehicleNumber} for "${product.name}". Available in lorry: ${availableRegular} regular + ${availableFree} free (${totalAvailable} total), bill requires: ${qty} sold + ${freeQty} free (${totalNeeded} total)`
-          );
+          const shortMsg = `Insufficient stock on Lorry ${lorry.vehicleNumber} for "${product.name}". Available in lorry: ${availableRegular} regular + ${availableFree} free (${totalAvailable} total), bill requires: ${qty} sold + ${freeQty} free (${totalNeeded} total)`;
+          // An offline bill: the goods were already handed over, so the sale is recorded and
+          // flagged. The lorry's stock goes below zero until the missing load is entered.
+          if (!isOfflineSync) throw new Error(shortMsg);
+          reviewReasons.push(`lorry showed only ${totalAvailable} of "${product.name}" but ${totalNeeded} were billed`);
         }
 
         const itemUnitPrice = item.unitPrice !== undefined && !isNaN(parseFloat(item.unitPrice)) && parseFloat(item.unitPrice) >= 0
@@ -5322,12 +5605,13 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           ? parseFloat(item.discountAmount)
           : 0;
 
-        const rawItemGross = itemUnitPrice * qty;
+        const rawItemGross = round2(itemUnitPrice * qty);
         if (itemDiscountPercent > 0 && itemDiscountAmount === 0) {
           itemDiscountAmount = (rawItemGross * itemDiscountPercent) / 100;
         }
+        itemDiscountAmount = round2(Math.min(itemDiscountAmount, rawItemGross));
 
-        const lineTotal = Math.max(0, rawItemGross - itemDiscountAmount);
+        const lineTotal = round2(Math.max(0, rawItemGross - itemDiscountAmount));
         subtotal += rawItemGross;
         totalItemDiscounts += itemDiscountAmount;
 
@@ -5343,21 +5627,23 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
 
         // 1. Deduct from Lorry Floating Stock:
         // Free issue units deduct from freeQuantity bucket first; remainder deducts from regular stock
-        const deductFromFree = Math.min(availableFree, freeQty);
+        const deductFromFree = Math.min(Math.max(0, availableFree), freeQty);
         const freeRemainder = freeQty - deductFromFree;
         const deductFromRegular = qty + freeRemainder;
 
-        await tx.lorryStock.update({
+        await tx.lorryStock.upsert({
           where: {
             lorryId_productId: {
               lorryId,
               productId: item.productId
             }
           },
-          data: {
+          update: {
             quantity: deductFromRegular > 0 ? { decrement: deductFromRegular } : undefined,
             freeQuantity: deductFromFree > 0 ? { decrement: deductFromFree } : undefined
-          }
+          },
+          // Only reached for a flagged offline bill of a product the lorry had no record of
+          create: { lorryId, productId: item.productId, quantity: -deductFromRegular, freeQuantity: 0 }
         });
 
         // 2. Update active loading sheet sold & free quantities if exists
@@ -5403,7 +5689,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           const retUnitPrice = ret.unitPrice !== undefined && !isNaN(parseFloat(ret.unitPrice)) && parseFloat(ret.unitPrice) >= 0
             ? parseFloat(ret.unitPrice)
             : retProduct.unitPrice;
-          const lineTotal = retQty * retUnitPrice;
+          const lineTotal = round2(retQty * retUnitPrice);
           returnAmount += lineTotal;
           const returnType = ret.returnType === 'RESALE' ? 'RESALE' : 'DAMAGE';
 
@@ -5416,8 +5702,23 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
             reason: ret.reason?.trim() || (returnType === 'DAMAGE' ? 'Market return / Damaged / Expired' : 'Good condition return')
           });
 
-          if (returnType === 'RESALE') {
-            // Good condition items returned to inventory (warehouse stock)
+          if (returnType === 'RESALE' && activeLoading) {
+            // Good returns are collected by the lorry and stay on it: they can be sold again on
+            // the route, and they reach the warehouse only when the lorry is unloaded or settled.
+            await tx.lorryStock.upsert({
+              where: { lorryId_productId: { lorryId, productId: retProduct.id } },
+              update: { quantity: { increment: retQty } },
+              create: { lorryId, productId: retProduct.id, quantity: retQty, freeQuantity: 0 }
+            });
+            // Make sure the product is on today's day sheet, so it is counted at settlement
+            if (!activeLoading.items.some(li => li.productId === retProduct.id)) {
+              const newLine = await tx.lorryLoadingItem.create({
+                data: { loadingId: activeLoading.id, productId: retProduct.id, loadedQty: 0, loadedFreeQty: 0 }
+              });
+              activeLoading.items.push(newLine);
+            }
+          } else if (returnType === 'RESALE') {
+            // No open trip for this lorry: the goods are already back at the warehouse
             await tx.product.update({
               where: { id: retProduct.id },
               data: { currentStock: { increment: retQty } }
@@ -5429,7 +5730,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
                 quantity: retQty,
                 isFreeIssue: false,
                 referenceId: paperBillNumber?.trim() || null,
-                notes: `Customer return in good condition (Bill #${paperBillNumber || 'Lorry'})`
+                notes: `Customer return in good condition (Bill #${paperBillNumber || 'Lorry'}; lorry had no open trip)`
               }
             });
           } else {
@@ -5461,36 +5762,49 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
       let finalDiscountPercentage = 0;
 
       if (reqDiscountAmount !== null && !isNaN(reqDiscountAmount) && reqDiscountAmount >= 0) {
-        billDiscountAmount = reqDiscountAmount;
+        billDiscountAmount = round2(reqDiscountAmount);
         finalDiscountPercentage = subtotalAfterItemDiscounts > 0 ? (billDiscountAmount / subtotalAfterItemDiscounts) * 100 : 0;
       } else if (reqDiscountPercent !== null && !isNaN(reqDiscountPercent) && reqDiscountPercent >= 0) {
         finalDiscountPercentage = reqDiscountPercent;
-        billDiscountAmount = (subtotalAfterItemDiscounts * reqDiscountPercent) / 100;
+        billDiscountAmount = round2((subtotalAfterItemDiscounts * reqDiscountPercent) / 100);
       } else {
         finalDiscountPercentage = customer.discountPercentage || 0;
-        billDiscountAmount = (subtotalAfterItemDiscounts * finalDiscountPercentage) / 100;
+        billDiscountAmount = round2((subtotalAfterItemDiscounts * finalDiscountPercentage) / 100);
       }
 
-      const totalDiscountAmount = totalItemDiscounts + billDiscountAmount;
+      const totalDiscountAmount = round2(totalItemDiscounts + billDiscountAmount);
 
       const reqAppliedCredit = req.body.appliedCreditAmount !== undefined ? parseFloat(req.body.appliedCreditAmount) : 0;
       const customerReturnCredit = customer.returnCreditBalance || 0;
-      const appliedCreditAmount = Math.min(Math.max(0, reqAppliedCredit), customerReturnCredit);
+      const appliedCreditAmount = round2(Math.min(Math.max(0, reqAppliedCredit || 0), customerReturnCredit));
 
       const bottleEx = parseBottleExchange(req.body.bottleExchange);
 
-      const netBeforeCredit = Math.max(0, subtotal - totalDiscountAmount - returnAmount);
-      const netTotal = Math.max(0, netBeforeCredit - appliedCreditAmount) + bottleEx.bottleChargeAmount;
+      subtotal = round2(subtotal);
+      returnAmount = round2(returnAmount);
+      const netBeforeCredit = round2(Math.max(0, subtotal - totalDiscountAmount - returnAmount));
+      const netTotal = round2(Math.max(0, netBeforeCredit - appliedCreditAmount) + bottleEx.bottleChargeAmount);
 
       const isCheque = paymentMethod === 'CHEQUE';
-      const paidAmount = isCheque
+      // Cash handed back as change is not part of the sale, so the amount paid is capped at the bill total
+      const tenderedAmount = isCheque
         ? netTotal
-        : parseFloat(cashReceived !== undefined ? cashReceived : (paymentMethod === 'CASH' ? netTotal : 0));
-      const paymentStatus = paidAmount >= netTotal ? 'PAID' : (paidAmount > 0 ? 'PARTIAL' : 'UNPAID');
-      const balanceAmount = Math.max(0, netTotal - paidAmount);
+        : round2(parseFloat(cashReceived !== undefined && cashReceived !== '' ? cashReceived : (paymentMethod === 'CASH' ? netTotal : 0)) || 0);
+      const paidAmount = round2(Math.min(Math.max(0, tenderedAmount), netTotal));
+      const { balance: balanceAmount, status: paymentStatus } = billPaymentState(netTotal, paidAmount);
 
       // Enforce Hard Credit Stop if this is a credit invoice (unpaid balance)
       let orderNotes = notes?.trim() || `Driver: ${lorry.driverName} (${lorry.vehicleNumber})`;
+      const priceOverrideTag = await enforcePricingLimits(tx, req, {
+        customer,
+        items: orderItemsToCreate,
+        returns: orderReturnsToCreate,
+        gross: subtotal,
+        totalDiscount: totalDiscountAmount,
+        isOfflineSync,
+        reviewReasons
+      });
+      if (priceOverrideTag) orderNotes = `${orderNotes} | ${priceOverrideTag}`;
       if (balanceAmount > 0 || paymentMethod === 'CREDIT') {
         const unpaidCustomerOrders = await tx.order.findMany({
           where: {
@@ -5512,6 +5826,8 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
         const ONE_DAY_MS = 1000 * 60 * 60 * 24;
         let oldestDays = 0;
         for (const uOrder of unpaidCustomerOrders) {
+          // A bill with nothing left to pay (e.g. a leftover fraction of a cent) is not overdue
+          if (billDue(uOrder) <= 0) continue;
           const dOpen = Math.max(0, Math.floor((nowMs - new Date(uOrder.createdAt).getTime()) / ONE_DAY_MS));
           if (dOpen > oldestDays) oldestDays = dOpen;
         }
@@ -5521,21 +5837,28 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
 
         if (isOverdue || isExceedLimit) {
           const { adminOverridePasscode } = req.body;
-          const authCheck = await verifyAdminCreditPasscode(adminOverridePasscode);
-          if (!authCheck.authorized) {
+          const authCheck = await verifyAdminCreditPasscode(adminOverridePasscode, req.authUser?.id);
+          if (!authCheck.authorized && isOfflineSync) {
+            // An offline bill: the goods were already handed over on credit, so record it and flag it
+            reviewReasons.push(isOverdue
+              ? `credit sale while the customer has bills ${oldestDays} days overdue (terms: ${maxAllowedDays} days)`
+              : `credit sale takes the customer over the credit limit (Rs. ${(customer.creditLimit || 0).toLocaleString()})`);
+          } else if (!authCheck.authorized) {
             const reason = isOverdue
               ? `Customer has unpaid bills ${oldestDays} days overdue (allowed credit terms: ${maxAllowedDays} days).`
               : `Customer outstanding balance will exceed credit limit (Rs. ${(customer.creditLimit || 0).toLocaleString()}).`;
             throw new Error(`HARD CREDIT STOP: ${reason} Admin Passcode is required to authorize credit sale. Or switch payment to CASH/CHEQUE.`);
           }
-          const authTag = `[Credit Override Authorized by ${authCheck.name}]`;
-          orderNotes = orderNotes ? `${orderNotes} | ${authTag}` : authTag;
+          if (authCheck.authorized) {
+            const authTag = `[Credit Override Authorized by ${authCheck.name}]`;
+            orderNotes = orderNotes ? `${orderNotes} | ${authTag}` : authTag;
+          }
         }
       }
 
       // Order number
       const todayStr = businessDateStr();
-      const isPureReturn = (!Array.isArray(items) || items.length === 0) && returnAmount > 0;
+      const isPureReturn = orderItemsToCreate.length === 0 && returnAmount > 0;
       const isExchangeOrder = Boolean(req.body.isExchangeOrder) || ((Array.isArray(items) && items.length > 0) && (Array.isArray(returnItems) && returnItems.length > 0));
       const orderPrefix = isPureReturn ? 'RET' : (isExchangeOrder ? 'EXC' : 'ORD');
       const orderNumber = await nextSequenceNumber(tx, 'order', 'orderNumber', `${orderPrefix}-${todayStr}-`, 4);
@@ -5571,7 +5894,9 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           cashReceived: isCheque ? 0 : paidAmount,
           paidAmount,
           balanceAmount,
-          notes: orderNotes,
+          notes: reviewReasons.length > 0
+            ? `${orderNotes} | ${NEEDS_REVIEW_TAG} Offline bill: ${reviewReasons.join('; ')}]`
+            : orderNotes,
           dispatchedAt: new Date(),
           deliveredAt: new Date(),
           latitude: latitude !== undefined && latitude !== null && !isNaN(parseFloat(latitude)) ? parseFloat(latitude) : (customer.latitude || null),
@@ -5637,14 +5962,12 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
         });
       }
 
+      // Returns worth more than this bill's goods leave a surplus for the customer. On a
+      // return-only bill the surplus first pays off the customer's oldest unpaid bills; only
+      // what is left becomes return credit for a later bill. (Before, a return-only bill did
+      // both with the full amount, crediting the customer twice.)
       const billGross = Math.max(0, subtotal - totalDiscountAmount);
-      const surplusReturnCredit = Math.max(0, returnAmount - billGross);
-      if (surplusReturnCredit > 0) {
-        await tx.customer.update({
-          where: { id: customerId },
-          data: { returnCreditBalance: { increment: surplusReturnCredit } }
-        });
-      }
+      let surplusReturnCredit = round2(Math.max(0, returnAmount - billGross));
 
       const creditAmount = balanceAmount;
       if (creditAmount > 0) {
@@ -5652,47 +5975,52 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           where: { id: customerId },
           data: { outstandingBalance: { increment: creditAmount } }
         });
-      } else if (isPureReturn && returnAmount > 0) {
-        // Direct Return Credit: reduce customer's pending outstanding balance
-        const currentBal = customer.outstandingBalance || 0;
-        const creditToApply = Math.min(currentBal, returnAmount);
-        if (creditToApply > 0) {
+      } else if (isPureReturn && surplusReturnCredit > 0 && (customer.outstandingBalance || 0) > 0) {
+        let remCredit = Math.min(customer.outstandingBalance || 0, surplusReturnCredit);
+        let knockedOff = 0;
+        const unpaidOrders = await tx.order.findMany({
+          where: {
+            customerId,
+            paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
+            status: { not: 'CANCELLED' }
+          },
+          orderBy: { createdAt: 'asc' }
+        });
+
+        for (const uOrd of unpaidOrders) {
+          if (remCredit <= 0) break;
+          const due = billDue(uOrd);
+          if (due <= 0) continue;
+          const applyAmt = round2(Math.min(remCredit, due));
+          const newPaid = round2((uOrd.paidAmount || 0) + applyAmt);
+          const state = billPaymentState(uOrd.netTotal, newPaid);
+
+          await tx.order.update({
+            where: { id: uOrd.id },
+            data: {
+              paidAmount: newPaid,
+              balanceAmount: state.balance,
+              paymentStatus: state.status
+            }
+          });
+          remCredit = round2(remCredit - applyAmt);
+          knockedOff = round2(knockedOff + applyAmt);
+        }
+
+        if (knockedOff > 0) {
           await tx.customer.update({
             where: { id: customerId },
-            data: { outstandingBalance: { decrement: creditToApply } }
+            data: { outstandingBalance: { decrement: knockedOff } }
           });
-
-          // Knock off oldest unpaid bills with the return credit
-          let remCredit = creditToApply;
-          const unpaidOrders = await tx.order.findMany({
-            where: {
-              customerId,
-              paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
-              status: { not: 'CANCELLED' }
-            },
-            orderBy: { createdAt: 'asc' }
-          });
-
-          for (const uOrd of unpaidOrders) {
-            if (remCredit <= 0) break;
-            const due = uOrd.balanceAmount > 0 ? uOrd.balanceAmount : Math.max(0, uOrd.netTotal - (uOrd.paidAmount || 0));
-            if (due <= 0) continue;
-            const applyAmt = Math.min(remCredit, due);
-            const newPaid = (uOrd.paidAmount || 0) + applyAmt;
-            const newBal = due - applyAmt;
-            const newStatus = newBal <= 0 ? 'PAID' : 'PARTIAL';
-
-            await tx.order.update({
-              where: { id: uOrd.id },
-              data: {
-                paidAmount: newPaid,
-                balanceAmount: newBal,
-                paymentStatus: newStatus
-              }
-            });
-            remCredit -= applyAmt;
-          }
+          surplusReturnCredit = round2(surplusReturnCredit - knockedOff);
         }
+      }
+
+      if (surplusReturnCredit > 0) {
+        await tx.customer.update({
+          where: { id: customerId },
+          data: { returnCreditBalance: { increment: surplusReturnCredit } }
+        });
       }
 
       // 5. Process Previous Bill Clearance (Bill-to-Bill Knock-off collected on this delivery visit)
@@ -5713,13 +6041,12 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           const targetOrder = await tx.order.findUnique({
             where: { id: prevBill.orderId }
           });
-          if (!targetOrder) continue;
+          // Only this customer's own bills can be settled here
+          if (!targetOrder || targetOrder.customerId !== customerId || targetOrder.status === 'CANCELLED') continue;
 
           const currentPaid = targetOrder.paidAmount || 0;
-          const currentBal = targetOrder.balanceAmount > 0
-            ? targetOrder.balanceAmount
-            : Math.max(0, targetOrder.netTotal - currentPaid);
-          const applyAmt = Math.min(prevPayAmount, currentBal);
+          const currentBal = billDue(targetOrder);
+          const applyAmt = round2(Math.min(prevPayAmount, currentBal));
           if (applyAmt <= 0) continue;
 
           const rcptNum: string = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
@@ -5750,9 +6077,8 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
           });
 
           // Update previous order paid amount and balance
-          const updatedPaid = currentPaid + applyAmt;
-          const updatedBal = Math.max(0, targetOrder.netTotal - updatedPaid);
-          const updatedStatus = updatedBal <= 0 ? 'PAID' : 'PARTIAL';
+          const updatedPaid = round2(currentPaid + applyAmt);
+          const { balance: updatedBal, status: updatedStatus } = billPaymentState(targetOrder.netTotal, updatedPaid);
 
           await tx.order.update({
             where: { id: targetOrder.id },
@@ -5835,60 +6161,6 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
         console.warn('[Visit Verify] Note:', visitErr);
       }
 
-      // 8. Auto-verify HR Attendance for Rep & Driver on route billing
-      try {
-        const { startOfDay: startOfToday, timeStr: chkTime } = getSriLankaNow();
-
-        // Auto check-in Rep
-        const repEmp = await getOrLinkRepEmployee(req.body.userId, lorryId);
-        if (repEmp) {
-          const repAtt = await tx.attendance.findFirst({
-            where: { employeeId: repEmp.id, date: { gte: startOfToday } }
-          });
-          if (!repAtt || !repAtt.checkInTime) {
-            await tx.attendance.upsert({
-              where: { employeeId_date: { employeeId: repEmp.id, date: startOfToday } },
-              create: {
-                employeeId: repEmp.id,
-                date: startOfToday,
-                status: 'PRESENT',
-                checkInTime: chkTime,
-                notes: `Auto-verified PRESENT via Route Bill #${newOrder.orderNumber}`
-              },
-              update: {
-                status: 'PRESENT',
-                checkInTime: chkTime
-              }
-            });
-          }
-        }
-
-        // Auto check-in Driver
-        const drvEmp = await getOrLinkDriverEmployee(lorryId);
-        if (drvEmp) {
-          const drvAtt = await tx.attendance.findFirst({
-            where: { employeeId: drvEmp.id, date: { gte: startOfToday } }
-          });
-          if (!drvAtt || !drvAtt.checkInTime) {
-            await tx.attendance.upsert({
-              where: { employeeId_date: { employeeId: drvEmp.id, date: startOfToday } },
-              create: {
-                employeeId: drvEmp.id,
-                date: startOfToday,
-                status: 'PRESENT',
-                checkInTime: chkTime,
-                notes: `Auto-verified PRESENT via Route Bill #${newOrder.orderNumber}`
-              },
-              update: {
-                status: 'PRESENT',
-                checkInTime: chkTime
-              }
-            });
-          }
-        }
-      } catch (attErr) {
-        console.warn('[HR Attendance Auto-Verification Warning]', attErr);
-      }
 
       // Auto-fulfill linked pre-orders if specified
       if (Array.isArray(req.body.fulfilledPreOrderIds) && req.body.fulfilledPreOrderIds.length > 0) {
@@ -5914,6 +6186,8 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
     });
 
     res.status(201).json(orderResult);
+    // Attendance is marked after the sale is saved, so it can never block or slow the bill
+    void autoMarkFieldStaffPresent(req.body.userId, lorryId, orderResult.orderNumber);
   } catch (error: any) {
     res.status(400).json({ error: error.message });
   }
@@ -5940,6 +6214,22 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
         where: { id: loadingId },
         include: { items: { include: { product: true } } }
       });
+      if (loading.lorryId !== lorryId) {
+        throw new Error('This loading sheet belongs to a different lorry.');
+      }
+
+      // Claim the sheet first. Only one request can move it out of LOADED/IN_TRANSIT, so a
+      // double tap or a retried request can never put the returned stock back twice.
+      const claimed = await tx.lorryLoading.updateMany({
+        where: { id: loadingId, status: { in: ['LOADED', 'IN_TRANSIT'] } },
+        data: { status: 'SETTLED' }
+      });
+      if (claimed.count === 0) {
+        throw new Error(`Loading sheet ${loading.loadingNumber} is already settled. Nothing was changed.`);
+      }
+
+      // Good customer returns collected during this trip are also on the lorry
+      const collectedReturns = await goodReturnsCollectedOnTrip(tx, loading);
 
       let totalReturned = 0;
       let totalReturnedFree = 0;
@@ -5995,7 +6285,8 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
         if (itemLine) {
           const totalDispatched = itemLine.soldQty + (itemLine.freeQty || 0);
           const totalLoaded = itemLine.loadedQty + (itemLine.loadedFreeQty || 0);
-          const discrepancy = totalLoaded - (totalDispatched + returnQty + returnFreeQty);
+          const collected = collectedReturns.get(ret.productId) || 0;
+          const discrepancy = totalLoaded + collected - (totalDispatched + returnQty + returnFreeQty);
           await tx.lorryLoadingItem.update({
             where: { id: itemLine.id },
             data: {
@@ -6558,7 +6849,13 @@ app.get('/api/customers/:id', async (req: Request, res: Response) => {
 app.post('/api/customers/:id/verify-credit-override', async (req: Request, res: Response) => {
   try {
     const { passcode } = req.body;
-    const result = await verifyAdminCreditPasscode(passcode);
+    const result = await verifyAdminCreditPasscode(passcode, req.authUser?.id);
+    if (result.lockedSeconds) {
+      return res.status(429).json({
+        authorized: false,
+        error: `Too many wrong PIN attempts. Try again in ${Math.ceil(result.lockedSeconds / 60)} minute(s).`
+      });
+    }
     if (!result.authorized) {
       return res.status(403).json({
         authorized: false,
@@ -6587,6 +6884,11 @@ app.post('/api/customers', async (req: Request, res: Response) => {
 
     const code = await nextSequenceNumber(prisma, 'customer', 'code', 'CUST-', 3);
 
+    // Only an admin sets a customer's price tier, discount and credit limit. A customer added
+    // by a rep starts on standard terms with the default credit limit from Settings.
+    const isAdmin = req.authUser?.role === 'ADMIN';
+    const defaultCreditLimit = Number(getSettings().defaultCreditLimit) || 50000;
+
     const customer = await prisma.customer.create({
       data: {
         code,
@@ -6596,9 +6898,11 @@ app.post('/api/customers', async (req: Request, res: Response) => {
         deliveryAddress: deliveryAddress.trim(),
         city: city?.trim() || 'Local',
         routeId: routeId || null,
-        pricingTier: pricingTier || 'STANDARD',
-        discountPercentage: parseFloat(discountPercentage || 0),
-        creditLimit: parseFloat(creditLimit || 50000),
+        pricingTier: isAdmin ? (pricingTier || 'STANDARD') : 'STANDARD',
+        discountPercentage: isAdmin ? (parseFloat(discountPercentage || 0) || 0) : 0,
+        creditLimit: isAdmin && creditLimit !== undefined && creditLimit !== null && creditLimit !== '' && !isNaN(parseFloat(creditLimit))
+          ? parseFloat(creditLimit)
+          : defaultCreditLimit,
         latitude: latitude !== undefined && latitude !== null && !isNaN(parseFloat(latitude)) ? parseFloat(latitude) : null,
         longitude: longitude !== undefined && longitude !== null && !isNaN(parseFloat(longitude)) ? parseFloat(longitude) : null
       },
@@ -6615,7 +6919,11 @@ app.post('/api/customers', async (req: Request, res: Response) => {
 app.put('/api/customers/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { name, companyName, phone, deliveryAddress, city, routeId, pricingTier, discountPercentage, creditLimit, outstandingBalance, latitude, longitude } = req.body;
+    const { name, companyName, phone, deliveryAddress, city, routeId, latitude, longitude } = req.body;
+    // Money terms and the balance owed are changed by an admin only; a rep can update contact
+    // details and location. (The balance owed normally changes only through bills and receipts.)
+    const isAdmin = req.authUser?.role === 'ADMIN';
+    const { pricingTier, discountPercentage, creditLimit, outstandingBalance } = isAdmin ? req.body : ({} as any);
 
     const updated = await prisma.customer.update({
       where: { id },
@@ -6835,7 +7143,7 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
       clientRef // optional unique id from the device, so a retried request is not recorded twice
     } = req.body;
 
-    const payAmount = parseFloat(amount);
+    const payAmount = round2(parseFloat(amount));
     if (isNaN(payAmount) || payAmount <= 0) {
       return res.status(400).json({ error: 'Valid positive payment amount required.' });
     }
@@ -6899,18 +7207,20 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
       if (Array.isArray(allocations) && allocations.length > 0) {
         // Specific user-defined allocations
         for (const alloc of allocations) {
-          const allocAmt = parseFloat(alloc.amount);
-          if (allocAmt <= 0) continue;
+          const allocAmt = round2(parseFloat(alloc.amount));
+          if (!(allocAmt > 0)) continue;
 
           const targetOrder = await tx.order.findUnique({ where: { id: alloc.orderId } });
-          if (!targetOrder) continue;
+          // Only this customer's own open bills can take the payment
+          if (!targetOrder || targetOrder.customerId !== id || targetOrder.status === 'CANCELLED') continue;
 
           const currentPaid = targetOrder.paidAmount || 0;
-          const currentBal = targetOrder.balanceAmount > 0 ? targetOrder.balanceAmount : Math.max(0, targetOrder.netTotal - currentPaid);
-          const applyAmt = Math.min(allocAmt, currentBal);
-          const newPaid = currentPaid + applyAmt;
-          const newBal = Math.max(0, targetOrder.netTotal - newPaid);
-          const newStatus = newBal <= 0 ? 'PAID' : 'PARTIAL';
+          const currentBal = billDue(targetOrder);
+          const applyAmt = round2(Math.min(allocAmt, currentBal, remainingToAllocate));
+          if (applyAmt <= 0) continue;
+          remainingToAllocate = round2(remainingToAllocate - applyAmt);
+          const newPaid = round2(currentPaid + applyAmt);
+          const { balance: newBal, status: newStatus } = billPaymentState(targetOrder.netTotal, newPaid);
 
           const createdAlloc = await tx.billPaymentAllocation.create({
             data: {
@@ -6947,15 +7257,14 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
           if (remainingToAllocate <= 0) break;
 
           const currentPaid = bill.paidAmount || 0;
-          const currentBal = bill.balanceAmount > 0 ? bill.balanceAmount : Math.max(0, bill.netTotal - currentPaid);
+          const currentBal = billDue(bill);
           if (currentBal <= 0) continue;
 
-          const applyAmt = Math.min(remainingToAllocate, currentBal);
-          remainingToAllocate -= applyAmt;
+          const applyAmt = round2(Math.min(remainingToAllocate, currentBal));
+          remainingToAllocate = round2(remainingToAllocate - applyAmt);
 
-          const newPaid = currentPaid + applyAmt;
-          const newBal = Math.max(0, bill.netTotal - newPaid);
-          const newStatus = newBal <= 0 ? 'PAID' : 'PARTIAL';
+          const newPaid = round2(currentPaid + applyAmt);
+          const { balance: newBal, status: newStatus } = billPaymentState(bill.netTotal, newPaid);
 
           const createdAlloc = await tx.billPaymentAllocation.create({
             data: {
@@ -7039,34 +7348,39 @@ app.delete('/api/customer-payments/:id', async (req: Request, res: Response) => 
       include: { allocations: true }
     });
 
+    // A bounced cheque has already been taken off its bills and added back to what the
+    // customer owes. Voiding it must not do that a second time.
+    const alreadyReversed = (payment as any).chequeStatus === 'BOUNCED';
+
     await prisma.$transaction(async (tx) => {
       // Revert allocations from orders
       for (const alloc of payment.allocations) {
         const order = await tx.order.findUnique({ where: { id: alloc.orderId } });
-        if (order) {
-          const newPaid = Math.max(0, (order.paidAmount || 0) - alloc.amount);
-          const newBal = Math.max(0, order.netTotal - newPaid);
-          const newStatus = newPaid <= 0 ? 'UNPAID' : (newBal <= 0 ? 'PAID' : 'PARTIAL');
+        if (order && !alreadyReversed) {
+          const newPaid = round2(Math.max(0, (order.paidAmount || 0) - alloc.amount));
+          const state = billPaymentState(order.netTotal, newPaid);
 
           await tx.order.update({
             where: { id: order.id },
             data: {
               paidAmount: newPaid,
-              balanceAmount: newBal,
+              balanceAmount: state.balance,
               cashReceived: newPaid,
-              paymentStatus: newStatus
+              paymentStatus: state.status
             }
           });
         }
         await tx.billPaymentAllocation.delete({ where: { id: alloc.id } });
       }
 
-      await tx.customer.update({
-        where: { id: payment.customerId },
-        data: {
-          outstandingBalance: { increment: payment.amount }
-        }
-      });
+      if (!alreadyReversed) {
+        await tx.customer.update({
+          where: { id: payment.customerId },
+          data: {
+            outstandingBalance: { increment: payment.amount }
+          }
+        });
+      }
 
       await tx.customerPayment.delete({
         where: { id }
@@ -7244,9 +7558,8 @@ app.put('/api/cheques/:id/status', async (req: Request, res: Response) => {
         for (const alloc of payment.allocations) {
           const order = alloc.order;
           if (order) {
-            const newPaid = Math.max(0, (order.paidAmount || 0) - alloc.amount);
-            const newBal = Math.max(0, order.netTotal - newPaid);
-            const newStatus = newPaid <= 0 ? 'UNPAID' : (newBal <= 0 ? 'PAID' : 'PARTIAL');
+            const newPaid = round2(Math.max(0, (order.paidAmount || 0) - alloc.amount));
+            const { balance: newBal, status: newStatus } = billPaymentState(order.netTotal, newPaid);
 
             await tx.order.update({
               where: { id: order.id },
@@ -7273,9 +7586,8 @@ app.put('/api/cheques/:id/status', async (req: Request, res: Response) => {
         for (const alloc of payment.allocations) {
           const order = alloc.order;
           if (order) {
-            const newPaid = Math.min(order.netTotal, (order.paidAmount || 0) + alloc.amount);
-            const newBal = Math.max(0, order.netTotal - newPaid);
-            const newStatus = newBal <= 0 ? 'PAID' : 'PARTIAL';
+            const newPaid = round2(Math.min(order.netTotal, (order.paidAmount || 0) + alloc.amount));
+            const { balance: newBal, status: newStatus } = billPaymentState(order.netTotal, newPaid);
 
             await tx.order.update({
               where: { id: order.id },
@@ -7401,6 +7713,53 @@ app.get('/api/orders', async (req: Request, res: Response) => {
 });
 
 // Get single order
+// Offline bills that were saved despite a problem (credit stop, not enough stock showing),
+// because the goods had already been handed over. An admin checks each one.
+app.get('/api/orders/needs-review', async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can review flagged bills.' });
+  }
+  try {
+    const orders = await prisma.order.findMany({
+      where: { notes: { contains: NEEDS_REVIEW_TAG }, status: { not: 'CANCELLED' } },
+      include: { customer: true, lorry: true },
+      orderBy: { createdAt: 'desc' }
+    });
+    res.json(orders.map(o => {
+      const start = (o.notes || '').indexOf(NEEDS_REVIEW_TAG);
+      const end = (o.notes || '').indexOf(']', start);
+      const reason = start >= 0
+        ? (o.notes || '').slice(start + NEEDS_REVIEW_TAG.length, end > start ? end : undefined).trim()
+        : '';
+      return { ...o, reviewReason: reason };
+    }));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/orders/:id/mark-reviewed', async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can review flagged bills.' });
+  }
+  try {
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: req.params.id } });
+    if (!(order.notes || '').includes(NEEDS_REVIEW_TAG)) {
+      return res.json(order);
+    }
+    const reviewer = (await prisma.user.findUnique({ where: { id: req.authUser.id } }))?.fullName || 'admin';
+    const updated = await prisma.order.update({
+      where: { id: order.id },
+      data: {
+        notes: (order.notes || '').replace(NEEDS_REVIEW_TAG, `[Reviewed by ${reviewer} on ${new Date().toISOString().slice(0, 10)}:`)
+      }
+    });
+    res.json(updated);
+  } catch (error: any) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
 app.get('/api/orders/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -7449,21 +7808,22 @@ app.post('/api/orders', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'At least one bill item or return item is required for the bill.' });
   }
 
-  // Idempotency Check by paperBillNumber
+  // Idempotency Check: the same counter bill sent again (offline sync retry, double tap) has the
+  // same paper bill number, customer and sold lines. A reused paper bill number on a different
+  // bill, or a lorry bill with the same number, is a different sale and must be saved.
   const cleanPaperBill = typeof paperBillNumber === 'string' && paperBillNumber.trim().length > 0 ? paperBillNumber.trim() : null;
   if (cleanPaperBill) {
     try {
-      const existingOrder = await prisma.order.findFirst({
-        where: {
-          paperBillNumber: cleanPaperBill,
-          status: { not: 'CANCELLED' }
-        },
-        include: {
+      const isWalkIn = !customerId || customerId === 'walk-in' || customerId === 'WALK-IN';
+      const existingOrder = await findDuplicateBill(
+        prisma,
+        { paperBillNumber: cleanPaperBill, customerId: isWalkIn ? null : customerId, lorryId: null, items, returnItems },
+        {
           customer: true,
           items: { include: { product: true } },
           returns: { include: { product: true } }
         }
-      });
+      );
       if (existingOrder) {
         console.log(`[Idempotency] Direct order with paperBillNumber "${cleanPaperBill}" already exists (${existingOrder.orderNumber}). Returning existing.`);
         return res.json(existingOrder);
@@ -7474,6 +7834,8 @@ app.post('/api/orders', async (req: Request, res: Response) => {
   }
 
   try {
+    const isOfflineSync = req.body.offlineSync === true;
+    const reviewReasons: string[] = [];
     const newOrder = await prisma.$transaction(async (tx) => {
       let customer;
       if (!customerId || customerId === 'walk-in' || customerId === 'WALK-IN') {
@@ -7504,7 +7866,10 @@ app.post('/api/orders', async (req: Request, res: Response) => {
       let totalFreeUnits = 0;
       const orderItemsToCreate = [];
 
-      for (const item of items) {
+      // Stock log rows are written once the bill number is known (see below)
+      const pendingStockMovements: { productId: string; quantity: number; isFreeIssue: boolean }[] = [];
+
+      for (const item of (Array.isArray(items) ? items : [])) {
         const product = await tx.product.findUniqueOrThrow({ where: { id: item.productId } });
         const qty = parseInt(item.quantity, 10) || 0;
         const freeQty = parseInt(item.freeQuantity, 10) || 0;
@@ -7517,9 +7882,10 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         const totalAvailable = availableRegular + availableFree;
 
         if (totalAvailable < totalNeeded) {
-          throw new Error(
-            `Insufficient warehouse stock for "${product.name}". Available: ${availableRegular} regular + ${availableFree} free (${totalAvailable} total), required: ${qty} sold + ${freeQty} free (${totalNeeded} total)`
-          );
+          const shortMsg = `Insufficient warehouse stock for "${product.name}". Available: ${availableRegular} regular + ${availableFree} free (${totalAvailable} total), required: ${qty} sold + ${freeQty} free (${totalNeeded} total)`;
+          // An offline bill: the goods were already handed over, so the sale is recorded and flagged
+          if (!isOfflineSync) throw new Error(shortMsg);
+          reviewReasons.push(`warehouse showed only ${totalAvailable} of "${product.name}" but ${totalNeeded} were billed`);
         }
 
         const itemUnitPrice = item.unitPrice !== undefined && !isNaN(parseFloat(item.unitPrice)) && parseFloat(item.unitPrice) >= 0
@@ -7534,12 +7900,13 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           ? parseFloat(item.discountAmount)
           : 0;
 
-        const rawItemGross = itemUnitPrice * qty;
+        const rawItemGross = round2(itemUnitPrice * qty);
         if (itemDiscountPercent > 0 && itemDiscountAmount === 0) {
           itemDiscountAmount = (rawItemGross * itemDiscountPercent) / 100;
         }
+        itemDiscountAmount = round2(Math.min(itemDiscountAmount, rawItemGross));
 
-        const lineTotal = Math.max(0, rawItemGross - itemDiscountAmount);
+        const lineTotal = round2(Math.max(0, rawItemGross - itemDiscountAmount));
         subtotal += rawItemGross;
         totalItemDiscounts += itemDiscountAmount;
         totalBilledUnits += qty;
@@ -7556,7 +7923,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         });
 
         // Deduct from Warehouse Stock (Promotional free units consume freeStock first)
-        const deductFromFree = Math.min(availableFree, freeQty);
+        const deductFromFree = Math.min(Math.max(0, availableFree), freeQty);
         const freeRemainder = freeQty - deductFromFree;
         const deductFromRegular = qty + freeRemainder;
 
@@ -7569,31 +7936,16 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         });
 
         if (deductFromRegular > 0) {
-          await tx.stockMovement.create({
-            data: {
-              productId: product.id,
-              type: 'OUTBOUND',
-              quantity: -deductFromRegular,
-              isFreeIssue: false,
-              notes: `Counter sales bill order (Regular stock)`
-            }
-          });
+          pendingStockMovements.push({ productId: product.id, quantity: deductFromRegular, isFreeIssue: false });
         }
-
         if (deductFromFree > 0) {
-          await tx.stockMovement.create({
-            data: {
-              productId: product.id,
-              type: 'OUTBOUND',
-              quantity: -deductFromFree,
-              isFreeIssue: true,
-              notes: `Promotional free issue issued on counter sales (Cost: Rs. 0.00)`
-            }
-          });
+          pendingStockMovements.push({ productId: product.id, quantity: deductFromFree, isFreeIssue: true });
         }
       }
 
-      if (orderItemsToCreate.length === 0) {
+      // A return-only bill (customer brings goods back, buys nothing) is allowed
+      const hasReturnLines = Array.isArray(returnItems) && returnItems.some((r: any) => (parseInt(r?.quantity, 10) || 0) > 0);
+      if (orderItemsToCreate.length === 0 && !hasReturnLines) {
         throw new Error('All bill item quantities are zero.');
       }
 
@@ -7625,7 +7977,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           const retUnitPrice = ret.unitPrice !== undefined && !isNaN(parseFloat(ret.unitPrice)) && parseFloat(ret.unitPrice) >= 0
             ? parseFloat(ret.unitPrice)
             : retProduct.unitPrice;
-          const retTotal = retQty * retUnitPrice;
+          const retTotal = round2(retQty * retUnitPrice);
           returnAmount += retTotal;
           const returnType = ret.returnType === 'RESALE' ? 'RESALE' : 'DAMAGE';
 
@@ -7682,36 +8034,50 @@ app.post('/api/orders', async (req: Request, res: Response) => {
       let finalDiscountPercentage = 0;
 
       if (reqDiscountAmount !== null && !isNaN(reqDiscountAmount) && reqDiscountAmount >= 0) {
-        billDiscountAmount = reqDiscountAmount;
+        billDiscountAmount = round2(reqDiscountAmount);
         finalDiscountPercentage = subtotalAfterItemDiscounts > 0 ? (billDiscountAmount / subtotalAfterItemDiscounts) * 100 : 0;
       } else if (reqDiscountPercent !== null && !isNaN(reqDiscountPercent) && reqDiscountPercent >= 0) {
         finalDiscountPercentage = reqDiscountPercent;
-        billDiscountAmount = (subtotalAfterItemDiscounts * reqDiscountPercent) / 100;
+        billDiscountAmount = round2((subtotalAfterItemDiscounts * reqDiscountPercent) / 100);
       } else {
         finalDiscountPercentage = customer.discountPercentage || 0;
-        billDiscountAmount = (subtotalAfterItemDiscounts * finalDiscountPercentage) / 100;
+        billDiscountAmount = round2((subtotalAfterItemDiscounts * finalDiscountPercentage) / 100);
       }
 
-      const totalDiscountAmount = totalItemDiscounts + billDiscountAmount;
+      const totalDiscountAmount = round2(totalItemDiscounts + billDiscountAmount);
 
       const reqAppliedCredit = req.body.appliedCreditAmount !== undefined ? parseFloat(req.body.appliedCreditAmount) : 0;
       const customerReturnCredit = customer.returnCreditBalance || 0;
-      const appliedCreditAmount = Math.min(Math.max(0, reqAppliedCredit), customerReturnCredit);
+      const appliedCreditAmount = round2(Math.min(Math.max(0, reqAppliedCredit || 0), customerReturnCredit));
 
       const bottleEx = parseBottleExchange(req.body.bottleExchange);
 
-      const netBeforeCredit = Math.max(0, subtotal - totalDiscountAmount - returnAmount);
-      const netTotal = Math.max(0, netBeforeCredit - appliedCreditAmount) + bottleEx.bottleChargeAmount;
+      subtotal = round2(subtotal);
+      returnAmount = round2(returnAmount);
+      const netBeforeCredit = round2(Math.max(0, subtotal - totalDiscountAmount - returnAmount));
+      const netTotal = round2(Math.max(0, netBeforeCredit - appliedCreditAmount) + bottleEx.bottleChargeAmount);
 
       const isCheque = paymentMethod === 'CHEQUE';
-      const paidAmount = isCheque
+      // Cash handed back as change is not part of the sale, so the amount paid is capped at the bill total.
+      // Payment status is always worked out here, never taken from the device.
+      const tenderedAmount = isCheque
         ? netTotal
-        : parseFloat(cashReceived !== undefined && cashReceived !== '' ? cashReceived : (paymentMethod === 'CASH' ? netTotal : 0));
-      const calculatedPaymentStatus = paymentStatus || (paidAmount >= netTotal ? 'PAID' : (paidAmount > 0 ? 'PARTIAL' : 'UNPAID'));
-      const balanceAmount = Math.max(0, netTotal - paidAmount);
+        : round2(parseFloat(cashReceived !== undefined && cashReceived !== '' ? cashReceived : (paymentMethod === 'CASH' ? netTotal : 0)) || 0);
+      const paidAmount = round2(Math.min(Math.max(0, tenderedAmount), netTotal));
+      const { balance: balanceAmount, status: calculatedPaymentStatus } = billPaymentState(netTotal, paidAmount);
 
       // Enforce Hard Credit Stop for registered customers if credit/unpaid
       let orderNotes = notes?.trim() || (walkInName ? `Walk-in: ${walkInName}` : 'Warehouse Direct Counter Sale');
+      const priceOverrideTag = await enforcePricingLimits(tx, req, {
+        customer,
+        items: orderItemsToCreate,
+        returns: orderReturnsToCreate,
+        gross: subtotal,
+        totalDiscount: totalDiscountAmount,
+        isOfflineSync,
+        reviewReasons
+      });
+      if (priceOverrideTag) orderNotes = `${orderNotes} | ${priceOverrideTag}`;
       if (customer.code !== 'WALK-IN' && (balanceAmount > 0 || paymentMethod === 'CREDIT')) {
         const unpaidCustomerOrders = await tx.order.findMany({
           where: {
@@ -7733,6 +8099,8 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         const ONE_DAY_MS = 1000 * 60 * 60 * 24;
         let oldestDays = 0;
         for (const uOrder of unpaidCustomerOrders) {
+          // A bill with nothing left to pay (e.g. a leftover fraction of a cent) is not overdue
+          if (billDue(uOrder) <= 0) continue;
           const dOpen = Math.max(0, Math.floor((nowMs - new Date(uOrder.createdAt).getTime()) / ONE_DAY_MS));
           if (dOpen > oldestDays) oldestDays = dOpen;
         }
@@ -7742,20 +8110,27 @@ app.post('/api/orders', async (req: Request, res: Response) => {
 
         if (isOverdue || isExceedLimit) {
           const { adminOverridePasscode } = req.body;
-          const authCheck = await verifyAdminCreditPasscode(adminOverridePasscode);
-          if (!authCheck.authorized) {
+          const authCheck = await verifyAdminCreditPasscode(adminOverridePasscode, req.authUser?.id);
+          if (!authCheck.authorized && isOfflineSync) {
+            // An offline bill: the goods were already handed over on credit, so record it and flag it
+            reviewReasons.push(isOverdue
+              ? `credit sale while the customer has bills ${oldestDays} days overdue (terms: ${maxAllowedDays} days)`
+              : `credit sale takes the customer over the credit limit (Rs. ${(customer.creditLimit || 0).toLocaleString()})`);
+          } else if (!authCheck.authorized) {
             const reason = isOverdue
               ? `Customer has unpaid bills ${oldestDays} days overdue (allowed credit terms: ${maxAllowedDays} days).`
               : `Customer outstanding balance will exceed credit limit (Rs. ${(customer.creditLimit || 0).toLocaleString()}).`;
             throw new Error(`HARD CREDIT STOP: ${reason} Admin Passcode is required to authorize credit sale. Or switch payment to CASH/CHEQUE.`);
           }
-          const authTag = `[Credit Override Authorized by ${authCheck.name}]`;
-          orderNotes = orderNotes ? `${orderNotes} | ${authTag}` : authTag;
+          if (authCheck.authorized) {
+            const authTag = `[Credit Override Authorized by ${authCheck.name}]`;
+            orderNotes = orderNotes ? `${orderNotes} | ${authTag}` : authTag;
+          }
         }
       }
 
       const todayStr = businessDateStr();
-      const isPureReturn = (!Array.isArray(items) || items.length === 0) && returnAmount > 0;
+      const isPureReturn = orderItemsToCreate.length === 0 && returnAmount > 0;
       const isExchangeOrder = Boolean(req.body.isExchangeOrder) || ((Array.isArray(items) && items.length > 0) && (Array.isArray(returnItems) && returnItems.length > 0));
       const orderPrefix = isPureReturn ? 'RET' : (isExchangeOrder ? 'EXC' : 'ORD');
       const orderNumber = await nextSequenceNumber(tx, 'order', 'orderNumber', `${orderPrefix}-${todayStr}-`, 4);
@@ -7790,7 +8165,9 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           cashReceived: isCheque ? 0 : paidAmount,
           paidAmount,
           balanceAmount,
-          notes: orderNotes,
+          notes: reviewReasons.length > 0
+            ? `${orderNotes} | ${NEEDS_REVIEW_TAG} Offline bill: ${reviewReasons.join('; ')}]`
+            : orderNotes,
           items: {
             create: orderItemsToCreate
           },
@@ -7842,16 +8219,19 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         });
       }
 
-      // Record Stock Movement Outbound
-      for (const item of orderItemsToCreate) {
-        const totalOut = item.quantity + (item.freeQuantity || 0);
+      // Record Stock Movement Outbound: one row per stock bucket (regular / free issue).
+      // Previously each sale was logged twice, doubling outbound figures in the stock report.
+      for (const mv of pendingStockMovements) {
         await tx.stockMovement.create({
           data: {
-            productId: item.productId,
+            productId: mv.productId,
             type: 'OUTBOUND',
-            quantity: -totalOut,
+            quantity: -mv.quantity,
+            isFreeIssue: mv.isFreeIssue,
             referenceId: createdOrder.orderNumber,
-            notes: `Counter Sale ${createdOrder.orderNumber} to ${customer.name}${item.freeQuantity ? ` (${item.freeQuantity} free promo)` : ''}`
+            notes: mv.isFreeIssue
+              ? `Counter Sale ${createdOrder.orderNumber} to ${customer.name} (free issue, Cost: Rs. 0.00)`
+              : `Counter Sale ${createdOrder.orderNumber} to ${customer.name}`
           }
         });
       }
@@ -7897,13 +8277,12 @@ app.post('/api/orders', async (req: Request, res: Response) => {
           if (isNaN(prevPayAmount) || prevPayAmount <= 0) continue;
 
           const targetOrder = await tx.order.findUnique({ where: { id: prevBill.orderId } });
-          if (!targetOrder) continue;
+          // Only this customer's own bills can be settled here
+          if (!targetOrder || targetOrder.customerId !== customer.id || targetOrder.status === 'CANCELLED') continue;
 
           const currentPaid = targetOrder.paidAmount || 0;
-          const currentBal = targetOrder.balanceAmount > 0
-            ? targetOrder.balanceAmount
-            : Math.max(0, targetOrder.netTotal - currentPaid);
-          const applyAmt = Math.min(prevPayAmount, currentBal);
+          const currentBal = billDue(targetOrder);
+          const applyAmt = round2(Math.min(prevPayAmount, currentBal));
           if (applyAmt <= 0) continue;
 
           const rcptNum: string = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
@@ -7928,9 +8307,8 @@ app.post('/api/orders', async (req: Request, res: Response) => {
             }
           });
 
-          const updatedPaid = currentPaid + applyAmt;
-          const updatedBal = Math.max(0, targetOrder.netTotal - updatedPaid);
-          const updatedStatus = updatedBal <= 0 ? 'PAID' : 'PARTIAL';
+          const updatedPaid = round2(currentPaid + applyAmt);
+          const { balance: updatedBal, status: updatedStatus } = billPaymentState(targetOrder.netTotal, updatedPaid);
 
           await tx.order.update({
             where: { id: targetOrder.id },
@@ -7993,60 +8371,6 @@ app.post('/api/orders', async (req: Request, res: Response) => {
         }
       }
 
-      // 8. Auto-verify HR Attendance for Rep & Driver on route billing
-      try {
-        const { startOfDay: startOfToday, timeStr: chkTime } = getSriLankaNow();
-
-        // Auto check-in Rep
-        const repEmp = await getOrLinkRepEmployee(req.body.userId, lorryId);
-        if (repEmp) {
-          const repAtt = await tx.attendance.findFirst({
-            where: { employeeId: repEmp.id, date: { gte: startOfToday } }
-          });
-          if (!repAtt || !repAtt.checkInTime) {
-            await tx.attendance.upsert({
-              where: { employeeId_date: { employeeId: repEmp.id, date: startOfToday } },
-              create: {
-                employeeId: repEmp.id,
-                date: startOfToday,
-                status: 'PRESENT',
-                checkInTime: chkTime,
-                notes: `Auto-verified PRESENT via Route Bill #${newOrder.orderNumber}`
-              },
-              update: {
-                status: 'PRESENT',
-                checkInTime: chkTime
-              }
-            });
-          }
-        }
-
-        // Auto check-in Driver
-        const drvEmp = await getOrLinkDriverEmployee(lorryId);
-        if (drvEmp) {
-          const drvAtt = await tx.attendance.findFirst({
-            where: { employeeId: drvEmp.id, date: { gte: startOfToday } }
-          });
-          if (!drvAtt || !drvAtt.checkInTime) {
-            await tx.attendance.upsert({
-              where: { employeeId_date: { employeeId: drvEmp.id, date: startOfToday } },
-              create: {
-                employeeId: drvEmp.id,
-                date: startOfToday,
-                status: 'PRESENT',
-                checkInTime: chkTime,
-                notes: `Auto-verified PRESENT via Route Bill #${newOrder.orderNumber}`
-              },
-              update: {
-                status: 'PRESENT',
-                checkInTime: chkTime
-              }
-            });
-          }
-        }
-      } catch (attErr) {
-        console.warn('[HR Attendance Auto-Verification Warning]', attErr);
-      }
 
       // Auto-fulfill linked pre-orders if specified
       if (Array.isArray(req.body.fulfilledPreOrderIds) && req.body.fulfilledPreOrderIds.length > 0) {
@@ -8071,85 +8395,260 @@ app.post('/api/orders', async (req: Request, res: Response) => {
     });
 
     res.status(201).json(newOrder);
+    // Attendance is marked after the sale is saved, so it can never block or slow the bill
+    void autoMarkFieldStaffPresent(req.body.userId, lorryId || undefined, newOrder.orderNumber);
   } catch (error: any) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// Update order status
+// Update order status. The only real change is cancelling a bill, which is admin-only and
+// undoes everything the bill did: stock, lorry day-sheet figures, customer balance, return
+// credit, returned goods, bottle balance and linked pre-orders. A cancelled bill stays
+// cancelled. Receipts recorded against the bill must be voided first, so money is never
+// silently moved between bills.
+const ORDER_STATUSES = ['PENDING', 'DELIVERED', 'CANCELLED'];
+
 app.patch('/api/orders/:id/status', async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { status } = req.body;
+  const { status, reason } = req.body;
+
+  if (!ORDER_STATUSES.includes(status)) {
+    return res.status(400).json({ error: `Invalid bill status. Use one of: ${ORDER_STATUSES.join(', ')}.` });
+  }
+  if (status === 'CANCELLED' && req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can cancel a bill.' });
+  }
 
   try {
     const updated = await prisma.$transaction(async (tx) => {
       const existing = await tx.order.findUniqueOrThrow({
         where: { id },
-        include: { items: true, customer: true }
+        include: { items: true, returns: true, customer: true, allocations: { include: { payment: true } } }
       });
 
-      if (status === 'CANCELLED' && existing.status !== 'CANCELLED') {
-        for (const item of existing.items) {
-          const restoreQty = item.quantity + (item.freeQuantity || 0);
+      if (existing.status === 'CANCELLED') {
+        if (status === 'CANCELLED') return existing;
+        throw new Error('This bill is cancelled and cannot be reopened. Enter a new bill instead.');
+      }
 
-          // If order was from lorry, return to lorry or warehouse
-          if (existing.lorryId) {
-            await tx.lorryStock.upsert({
-              where: {
-                lorryId_productId: {
-                  lorryId: existing.lorryId,
-                  productId: item.productId
-                }
-              },
-              update: { quantity: { increment: restoreQty } },
-              create: {
-                lorryId: existing.lorryId,
-                productId: item.productId,
-                quantity: restoreQty
+      if (status !== 'CANCELLED') {
+        return tx.order.update({
+          where: { id },
+          data: {
+            status,
+            deliveredAt: status === 'DELIVERED' ? new Date() : existing.deliveredAt
+          }
+        });
+      }
+
+      // ---- Cancelling ----
+      if (existing.allocations.length > 0) {
+        const receipts = Array.from(new Set(existing.allocations.map(a => a.payment?.receiptNumber).filter(Boolean)));
+        throw new Error(
+          `Payments are recorded against this bill (receipt ${receipts.join(', ')}). ` +
+          `Void ${receipts.length > 1 ? 'those receipts' : 'that receipt'} in the customer's payment history first, then cancel the bill.`
+        );
+      }
+      if (existing.items.length === 0) {
+        throw new Error('A return-only bill cannot be cancelled, because its credit may already have paid off other bills. Enter a correcting bill instead.');
+      }
+
+      const isWalkIn = existing.customer.code === 'WALK-IN';
+      const ref = existing.orderNumber;
+
+      // 1. Sold goods go back where they came from
+      let activeLoading: any = null;
+      if (existing.lorryId) {
+        activeLoading = await tx.lorryLoading.findFirst({
+          where: {
+            lorryId: existing.lorryId,
+            status: { in: ['LOADED', 'IN_TRANSIT'] },
+            date: { lte: existing.createdAt }
+          },
+          orderBy: { date: 'desc' },
+          include: { items: true }
+        });
+      }
+      // A lorry bill whose day sheet is already settled: the lorry's stock was counted back
+      // into the warehouse at settlement, so the goods are returned to the warehouse.
+      const backToLorry = Boolean(existing.lorryId && activeLoading);
+
+      for (const item of existing.items) {
+        const qty = item.quantity || 0;
+        const freeQty = item.freeQuantity || 0;
+        if (qty + freeQty <= 0) continue;
+
+        if (backToLorry) {
+          await tx.lorryStock.upsert({
+            where: { lorryId_productId: { lorryId: existing.lorryId!, productId: item.productId } },
+            update: { quantity: { increment: qty }, freeQuantity: { increment: freeQty } },
+            create: { lorryId: existing.lorryId!, productId: item.productId, quantity: qty, freeQuantity: freeQty }
+          });
+          const loadingItem = activeLoading.items.find((li: any) => li.productId === item.productId);
+          if (loadingItem) {
+            await tx.lorryLoadingItem.update({
+              where: { id: loadingItem.id },
+              data: {
+                soldQty: Math.max(0, (loadingItem.soldQty || 0) - qty),
+                freeQty: Math.max(0, (loadingItem.freeQty || 0) - freeQty)
               }
             });
-          } else {
-            await tx.product.update({
-              where: { id: item.productId },
-              data: { currentStock: { increment: restoreQty } }
-            });
+            loadingItem.soldQty = Math.max(0, (loadingItem.soldQty || 0) - qty);
+            loadingItem.freeQty = Math.max(0, (loadingItem.freeQty || 0) - freeQty);
           }
-
-          await tx.stockMovement.create({
+        } else {
+          await tx.product.update({
+            where: { id: item.productId },
             data: {
-              productId: item.productId,
-              type: 'RETURN',
-              quantity: restoreQty,
-              referenceId: existing.orderNumber,
-              notes: `Order cancelled; stock restored (${item.quantity} sold${item.freeQuantity ? ` + ${item.freeQuantity} free promo` : ''})`
+              currentStock: qty > 0 ? { increment: qty } : undefined,
+              freeStock: freeQty > 0 ? { increment: freeQty } : undefined
             }
           });
         }
 
-        // Only revert the unpaid credit portion of this bill from customer balance
-        const creditToRevert = existing.balanceAmount > 0
-          ? existing.balanceAmount
-          : (existing.paymentStatus === 'UNPAID' ? existing.netTotal : 0);
+        if (!backToLorry) {
+          if (qty > 0) {
+            await tx.stockMovement.create({
+              data: {
+                productId: item.productId,
+                type: 'RETURN',
+                quantity: qty,
+                isFreeIssue: false,
+                referenceId: ref,
+                notes: `Bill ${ref} cancelled; sold stock returned to warehouse`
+              }
+            });
+          }
+          if (freeQty > 0) {
+            await tx.stockMovement.create({
+              data: {
+                productId: item.productId,
+                type: 'RETURN',
+                quantity: freeQty,
+                isFreeIssue: true,
+                referenceId: ref,
+                notes: `Bill ${ref} cancelled; free issue stock returned to warehouse`
+              }
+            });
+          }
+        }
+      }
 
-        if (creditToRevert > 0 && existing.customer.code !== 'WALK-IN') {
+      // 2. Lorry day-sheet figures, so the day-end cash and stock reconcile
+      if (backToLorry) {
+        const cashPart = existing.paymentMethod === 'CHEQUE' ? 0 : (existing.paidAmount || 0);
+        await tx.lorryLoading.update({
+          where: { id: activeLoading.id },
+          data: {
+            totalSoldItems: Math.max(0, (activeLoading.totalSoldItems || 0) - existing.items.reduce((a, b) => a + (b.quantity || 0), 0)),
+            totalFreeItems: Math.max(0, (activeLoading.totalFreeItems || 0) - existing.items.reduce((a, b) => a + (b.freeQuantity || 0), 0)),
+            totalSalesAmount: round2(Math.max(0, (activeLoading.totalSalesAmount || 0) - existing.netTotal)),
+            cashCollected: round2(Math.max(0, (activeLoading.cashCollected || 0) - cashPart)),
+            creditGiven: round2(Math.max(0, (activeLoading.creditGiven || 0) - (existing.balanceAmount || 0)))
+          }
+        });
+      }
+
+      // 3. Goods the customer returned on this bill go back off our books
+      for (const ret of existing.returns) {
+        if ((ret.quantity || 0) <= 0) continue;
+        const isResale = ret.returnType === 'RESALE';
+        if (isResale && backToLorry) {
+          // Good returns on an open trip were put on the lorry, so they come off the lorry
+          await tx.lorryStock.upsert({
+            where: { lorryId_productId: { lorryId: existing.lorryId!, productId: ret.productId } },
+            update: { quantity: { decrement: ret.quantity } },
+            create: { lorryId: existing.lorryId!, productId: ret.productId, quantity: -ret.quantity, freeQuantity: 0 }
+          });
+          continue;
+        }
+        await tx.product.update({
+          where: { id: ret.productId },
+          data: isResale
+            ? { currentStock: { decrement: ret.quantity } }
+            : { damageStock: { decrement: ret.quantity } }
+        });
+        await tx.stockMovement.create({
+          data: {
+            productId: ret.productId,
+            type: isResale ? 'RETURN' : 'DAMAGE_RETURN',
+            quantity: -ret.quantity,
+            isFreeIssue: false,
+            referenceId: ref,
+            notes: `Bill ${ref} cancelled; customer return reversed`
+          }
+        });
+      }
+
+      // 4. Customer balance and return credit
+      if (!isWalkIn) {
+        const billGross = Math.max(0, (existing.subtotal || 0) - (existing.discountAmount || 0));
+        const surplusCredit = round2(Math.max(0, (existing.returnAmount || 0) - billGross));
+        const creditChange = round2((existing.appliedCreditAmount || 0) - surplusCredit);
+        const owed = round2(existing.balanceAmount || 0);
+        if (owed > 0 || creditChange !== 0) {
           await tx.customer.update({
             where: { id: existing.customerId },
-            data: { outstandingBalance: { decrement: creditToRevert } }
+            data: {
+              outstandingBalance: owed > 0 ? { decrement: owed } : undefined,
+              returnCreditBalance: creditChange !== 0 ? { increment: creditChange } : undefined
+            }
           });
         }
       }
 
-      return await tx.order.update({
+      // 5. Empty bottle balance
+      const bottleDelta =
+        (existing.deliveredBottles || 0) -
+        (existing.returnedGoodBottles || 0) -
+        (existing.damagedBottles || 0) -
+        (existing.missingBottles || 0);
+      const hadBottles =
+        (existing.deliveredBottles || 0) + (existing.returnedGoodBottles || 0) +
+        (existing.damagedBottles || 0) + (existing.missingBottles || 0) + (existing.retainedBottles || 0) > 0;
+      if (hadBottles && !isWalkIn) {
+        const newBottleBalance = Math.max(0, (existing.customer.emptyBottleBalance || 0) - bottleDelta);
+        await tx.customer.update({
+          where: { id: existing.customerId },
+          data: { emptyBottleBalance: newBottleBalance }
+        });
+        await tx.customerBottleTransaction.create({
+          data: {
+            customerId: existing.customerId,
+            orderId: existing.id,
+            lorryId: existing.lorryId,
+            userId: req.authUser?.id || null,
+            type: 'MANUAL_ADJUSTMENT',
+            balanceAfter: newBottleBalance,
+            notes: `Bill ${ref} cancelled; bottle movement on that bill reversed`
+          }
+        });
+      }
+
+      // 6. Pre-orders this bill fulfilled are open again
+      await tx.preOrder.updateMany({
+        where: { fulfilledOrderId: existing.id },
+        data: { status: 'PENDING', fulfilledOrderId: null, fulfilledAt: null }
+      });
+
+      const who = req.authUser ? (await tx.user.findUnique({ where: { id: req.authUser.id } }))?.fullName : null;
+      const cancelNote = `[Cancelled ${new Date().toISOString().slice(0, 10)} by ${who || 'admin'}${typeof reason === 'string' && reason.trim() ? `: ${reason.trim()}` : ''}]`;
+
+      return tx.order.update({
         where: { id },
         data: {
-          status,
-          deliveredAt: status === 'DELIVERED' ? new Date() : existing.deliveredAt
-        },
-        include: { customer: true, lorry: true, route: true, items: { include: { product: true } } }
+          status: 'CANCELLED',
+          notes: existing.notes ? `${existing.notes} | ${cancelNote}` : cancelNote
+        }
       });
-    });
+    }, { timeout: 20000 });
 
-    res.json(updated);
+    const full = await prisma.order.findUnique({
+      where: { id },
+      include: { customer: true, lorry: true, route: true, items: { include: { product: true } }, returns: { include: { product: true } } }
+    });
+    res.json(full || updated);
   } catch (error: any) {
     res.status(400).json({ error: error.message });
   }

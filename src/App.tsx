@@ -311,6 +311,7 @@ export const AppContent: React.FC = () => {
       <InvoiceModal
         order={activeInvoiceOrder}
         onClose={() => setActiveInvoiceOrder(null)}
+        canCancel={currentUser.role === 'ADMIN'}
       />
     </div>
   );

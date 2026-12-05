@@ -51,6 +51,8 @@ export interface LorryLoadingItem {
   returnedQty: number;
   returnedFreeQty?: number;
   discrepancyQty: number;
+  /** Good-condition customer returns collected on this trip (they ride back on the lorry) */
+  customerReturnQty?: number;
 }
 
 export interface LorryLoading {
@@ -483,6 +485,8 @@ export interface SystemSettings {
   lowStockThreshold: number;
   adminCreditPasscode?: string;
   maxCreditDays?: number;
+  /** Extra discount % a rep may give on top of the customer's own discount */
+  maxRepExtraDiscountPercent?: number;
 }
 
 export type ExpenseCategory =

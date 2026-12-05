@@ -7,7 +7,9 @@ import {
   Check,
   Loader2,
   Smartphone,
-  Settings
+  Settings,
+  Ban,
+  AlertTriangle
 } from 'lucide-react';
 import { Order, SystemSettings } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
@@ -25,12 +27,17 @@ interface InvoiceModalProps {
   order: Order | null;
   onClose: () => void;
   defaultFormat?: '80mm' | 'a4';
+  /** Admins can cancel a bill from here */
+  canCancel?: boolean;
+  onCancelled?: (order: Order) => void;
 }
 
 export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   order,
   onClose,
-  defaultFormat = '80mm'
+  defaultFormat = '80mm',
+  canCancel = false,
+  onCancelled
 }) => {
   const { formatMoney } = useCurrency();
   const [companySettings, setCompanySettings] = useState<SystemSettings | null>(null);
@@ -42,9 +49,16 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [receiptBytes, setReceiptBytes] = useState<Uint8Array | null>(null);
   const [loadedOrder, setLoadedOrder] = useState<Order | null>(order);
   const [loadingDetails, setLoadingDetails] = useState<boolean>(false);
+  const [showCancelConfirm, setShowCancelConfirm] = useState<boolean>(false);
+  const [cancelReason, setCancelReason] = useState<string>('');
+  const [cancelling, setCancelling] = useState<boolean>(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   useEffect(() => {
     setLoadedOrder(order);
+    setShowCancelConfirm(false);
+    setCancelReason('');
+    setCancelError(null);
     if (order) {
       SettingsService.get()
         .then((s) => setCompanySettings(s))
@@ -72,6 +86,22 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const returns = activeOrder.returns || [];
   const customer = activeOrder.customer;
   const lorry = activeOrder.lorry;
+
+  const handleConfirmCancel = async () => {
+    if (!activeOrder?.id) return;
+    setCancelling(true);
+    setCancelError(null);
+    try {
+      const cancelled = await OrderService.updateStatus(activeOrder.id, 'CANCELLED', cancelReason.trim() || undefined);
+      setLoadedOrder(cancelled);
+      setShowCancelConfirm(false);
+      onCancelled?.(cancelled);
+    } catch (err: any) {
+      setCancelError(err?.response?.data?.error || err?.message || 'Could not cancel this bill.');
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const handleSystemPrint = () => {
     executeSystemPrint();
@@ -222,6 +252,18 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <span>Print {format === '80mm' ? '80mm' : 'Bill'}</span>
             </button>
 
+            {canCancel && activeOrder.id && activeOrder.status !== 'CANCELLED' && (
+              <button
+                type="button"
+                onClick={() => { setShowCancelConfirm(true); setCancelError(null); }}
+                className="px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                title="Cancel this bill and reverse its stock and balances"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Cancel bill</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onClose}
@@ -231,6 +273,54 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             </button>
           </div>
         </div>
+
+        {activeOrder.status === 'CANCELLED' && (
+          <div className="px-4 py-2 text-xs font-bold flex items-center gap-2 border-b bg-rose-50 text-rose-800 border-rose-200 print:hidden">
+            <Ban className="w-4 h-4 shrink-0" />
+            <span>This bill is cancelled. Its stock and balances have been reversed.</span>
+          </div>
+        )}
+
+        {showCancelConfirm && activeOrder.status !== 'CANCELLED' && (
+          <div className="px-4 py-3 border-b bg-rose-50 border-rose-200 print:hidden space-y-2">
+            <div className="flex items-start gap-2 text-xs text-rose-900">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Cancel bill <b>{activeOrder.orderNumber}</b>? Sold goods go back to stock (to the lorry if its day
+                sheet is still open, otherwise to the warehouse), and the customer's balance, return credit and
+                bottle count are reversed. This cannot be undone. If a payment receipt was recorded against this
+                bill, void it first in the customer's payment history.
+              </span>
+            </div>
+            <input
+              type="text"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="Reason (optional), e.g. wrong customer"
+              className="w-full bg-white border border-rose-200 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-400"
+            />
+            {cancelError && <div className="text-xs font-semibold text-rose-700">{cancelError}</div>}
+            <div className="flex items-center gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => setShowCancelConfirm(false)}
+                disabled={cancelling}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-white border border-slate-200 cursor-pointer"
+              >
+                Keep bill
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCancel}
+                disabled={cancelling}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {cancelling && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Cancel bill
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Live Bluetooth Status Banner (if active) */}
         {btStatus && (

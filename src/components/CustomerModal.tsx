@@ -10,6 +10,8 @@ interface CustomerModalProps {
   onClose: () => void;
   onSaved: (customer?: Customer) => void;
   defaultRouteId?: string;
+  /** Price tier, discount and credit limit are set by an admin only (reps don't see them) */
+  canEditTerms?: boolean;
 }
 
 export const CustomerModal: React.FC<CustomerModalProps> = ({
@@ -17,7 +19,8 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
   isOpen,
   onClose,
   onSaved,
-  defaultRouteId
+  defaultRouteId,
+  canEditTerms = true
 }) => {
   const { currencyConfig } = useCurrency();
   const [routes, setRoutes] = useState<Route[]>([]);
@@ -307,7 +310,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          {canEditTerms && <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="text-xs font-bold uppercase tracking-wider text-black block mb-1">
                 Pricing Tier
@@ -351,7 +354,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0071E3]"
               />
             </div>
-          </div>
+          </div>}
 
           <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
             <button

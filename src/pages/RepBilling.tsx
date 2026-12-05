@@ -190,6 +190,8 @@ export const RepBilling: React.FC<RepBillingProps> = ({
   // Credit Stop Override State
   const [showAdminPasscodeModal, setShowAdminPasscodeModal] = useState<boolean>(false);
   const [adminOverridePasscode, setAdminOverridePasscode] = useState<string | null>(null);
+  // Set when the server says the bill is outside the selling limits (price, discount, free units)
+  const [priceCheckMessage, setPriceCheckMessage] = useState<string | null>(null);
   const [authorizedByName, setAuthorizedByName] = useState<string | null>(null);
 
   // Rep Attendance & Salary Slip State
@@ -296,8 +298,9 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         loadFinishedBills(selectedLorryId || undefined);
         refreshRepDataRef.current(true);
       } else if (res.errors.length > 0) {
-        setSyncStatusToast(`⚠️ Sync failed for ${res.errors.length} item(s). Check connection.`);
-        setTimeout(() => setSyncStatusToast(null), 4000);
+        // Show the server's actual reason, not just "check connection"
+        setSyncStatusToast(`⚠️ ${res.errors.length} offline item(s) not sent yet: ${res.errors[0]}`);
+        setTimeout(() => setSyncStatusToast(null), 8000);
       } else {
         setSyncStatusToast(null);
       }
@@ -2290,7 +2293,15 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         setFinishedBills(prev => [createdOrder, ...prev]);
       }
     } catch (err: any) {
-      setErrorMessage(err.response?.data?.error || err.message || 'Failed to complete bill.');
+      const msg: string = err.response?.data?.error || err.message || 'Failed to complete bill.';
+      if (msg.startsWith('PRICE CHECK:') && !/Too many wrong PIN/.test(msg)) {
+        // Outside the selling limits: an admin can approve it with the PIN
+        setPriceCheckMessage(msg.replace('PRICE CHECK:', '').trim());
+        setShowAdminPasscodeModal(true);
+        setErrorMessage(msg.replace('PRICE CHECK:', '').trim());
+      } else {
+        setErrorMessage(msg.replace('PRICE CHECK:', '').trim());
+      }
     } finally {
       setSubmitting(false);
       isSubmittingCheckoutRef.current = false;
@@ -2304,6 +2315,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
     setAdminOverridePasscode(null);
     setAuthorizedByName(null);
     setShowAdminPasscodeModal(false);
+    setPriceCheckMessage(null);
     setBillingMethod('NORMAL');
     setCustomerUnpaidBills([]);
     setSettlePrevAmount('');
@@ -4755,6 +4767,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
       {/* QUICK ADD CUSTOMER MODAL FOR REP */}
       <CustomerModal
         customer={null}
+        canEditTerms={false}
         isOpen={showAddCustomerModal}
         onClose={() => setShowAddCustomerModal(false)}
         defaultRouteId={selectedLorry?.routeId || user?.lorry?.routeId || undefined}
@@ -5599,17 +5612,24 @@ export const RepBilling: React.FC<RepBillingProps> = ({
       <AdminPasscodeModal
         isOpen={showAdminPasscodeModal}
         customer={selectedCustomer}
-        onClose={() => setShowAdminPasscodeModal(false)}
+        title={priceCheckMessage ? 'Price Approval Needed' : undefined}
+        subtitle={priceCheckMessage ? 'Outside the selling limits' : undefined}
+        reason={priceCheckMessage || undefined}
+        onClose={() => { setShowAdminPasscodeModal(false); setPriceCheckMessage(null); }}
         onAuthorize={(pin, authName) => {
           setAdminOverridePasscode(pin);
           setAuthorizedByName(authName);
           setShowAdminPasscodeModal(false);
+          if (priceCheckMessage) {
+            setPriceCheckMessage(null);
+            setErrorMessage(`Approved by ${authName}. Tap Complete Bill again to save it.`);
+          }
         }}
-        onSwitchToCash={() => {
+        onSwitchToCash={priceCheckMessage ? undefined : () => {
           setPaymentMethod('CASH');
           setShowAdminPasscodeModal(false);
         }}
-        onSwitchToCheque={() => {
+        onSwitchToCheque={priceCheckMessage ? undefined : () => {
           setPaymentMethod('CHEQUE');
           setShowAdminPasscodeModal(false);
         }}

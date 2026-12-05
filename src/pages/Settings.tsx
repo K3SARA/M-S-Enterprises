@@ -43,8 +43,9 @@ export const Settings: React.FC = () => {
     defaultCurrency: 'LKR',
     defaultCreditLimit: 50000,
     lowStockThreshold: 10,
-    adminCreditPasscode: '8888',
-    maxCreditDays: 30
+    adminCreditPasscode: '',
+    maxCreditDays: 30,
+    maxRepExtraDiscountPercent: 0
   });
 
   const [loading, setLoading] = useState(true);
@@ -1005,13 +1006,33 @@ export const Settings: React.FC = () => {
                 </label>
                 <input
                   type="text"
-                  value={settings.adminCreditPasscode || '8888'}
+                  value={settings.adminCreditPasscode || ''}
                   onChange={(e) => setSettings({ ...settings, adminCreditPasscode: e.target.value })}
-                  placeholder="8888"
+                  placeholder="Set your own PIN"
                   className="w-full bg-slate-50 border border-rose-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
                 />
                 <span className="text-[11px] text-slate-400 mt-1 block">
-                  Authorizes credit invoices for shops with overdue bills &gt; 30 days. Default: 8888.
+                  Approves credit sales past the credit stop, and rep bills outside the selling limits. Set a PIN
+                  only admins know (not 8888, which is never accepted). An admin's own password also works.
+                </span>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                  Extra Discount Reps May Give (%)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value={settings.maxRepExtraDiscountPercent ?? 0}
+                  onChange={(e) => setSettings({ ...settings, maxRepExtraDiscountPercent: Math.max(0, parseFloat(e.target.value) || 0) })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <span className="text-[11px] text-slate-400 mt-1 block">
+                  On top of each customer's own discount. Reps also cannot sell below the price list or give more free
+                  units than the promotion. Anything beyond that needs the admin PIN. Default: 0%.
                 </span>
               </div>
 

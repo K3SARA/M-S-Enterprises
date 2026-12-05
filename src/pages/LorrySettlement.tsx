@@ -21,6 +21,7 @@ interface ReturnRow {
   loadedFreeQty: number;
   soldQty: number;
   freeQty: number;
+  customerReturnQty: number;
   expectedRemaining: number;
   returnedQty: number;
   returnedFreeQty: number;
@@ -76,10 +77,12 @@ export const LorrySettlement: React.FC = () => {
       if (active) {
         const rows: ReturnRow[] = active.items.map(item => {
           const totalOutflow = item.soldQty + (item.freeQty || 0);
-          const totalLoaded = item.loadedQty + (item.loadedFreeQty || 0);
+          const collected = item.customerReturnQty || 0;
+          // Good returns collected from customers ride back on the lorry and are counted here
+          const totalLoaded = item.loadedQty + (item.loadedFreeQty || 0) + collected;
           const expected = Math.max(0, totalLoaded - totalOutflow);
           // Default: allocate remaining return to regular stock first, and free stock if remaining > loadedQty
-          const retRegular = Math.min(expected, Math.max(0, item.loadedQty - item.soldQty));
+          const retRegular = Math.min(expected, Math.max(0, item.loadedQty + collected - item.soldQty));
           const retFree = Math.max(0, expected - retRegular);
           return {
             productId: item.productId,
@@ -89,6 +92,7 @@ export const LorrySettlement: React.FC = () => {
             loadedFreeQty: item.loadedFreeQty || 0,
             soldQty: item.soldQty,
             freeQty: item.freeQty || 0,
+            customerReturnQty: collected,
             expectedRemaining: expected,
             returnedQty: retRegular,
             returnedFreeQty: retFree
@@ -334,13 +338,14 @@ export const LorrySettlement: React.FC = () => {
             </div>
 
             <div className="overflow-x-auto -mx-4 sm:mx-0 px-4 sm:px-0">
-              <table className="w-full text-left text-sm min-w-[620px]">
+              <table className="w-full text-left text-sm min-w-[720px]">
                 <thead>
                   <tr className="border-b border-slate-100 text-xs font-bold text-slate-500 uppercase tracking-wider">
                     <th className="py-3 px-3.5">Product Name</th>
                     <th className="py-3 px-3.5 text-center">Loaded</th>
                     <th className="py-3 px-3.5 text-center">Paid Sold</th>
                     <th className="py-3 px-3.5 text-center">Free Issued</th>
+                    <th className="py-3 px-3.5 text-center" title="Good-condition returns collected from customers on this trip">Returns Collected</th>
                     <th className="py-3 px-3.5 text-center">Expected Left</th>
                     <th className="py-3 px-3.5 text-center">Actual Returned</th>
                     <th className="py-3 px-3.5 text-right">Shortage</th>
@@ -369,6 +374,15 @@ export const LorrySettlement: React.FC = () => {
                             <span className="text-slate-400">0</span>
                           )}
                         </td>
+                        <td className="py-3 px-3 text-center font-mono font-semibold text-violet-600">
+                          {row.customerReturnQty > 0 ? (
+                            <span className="px-2 py-0.5 bg-violet-50 text-violet-700 rounded-md">
+                              +{row.customerReturnQty} {row.unit}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">0</span>
+                          )}
+                        </td>
                         <td className="py-3 px-3 text-center font-mono font-bold text-slate-800">
                           {row.expectedRemaining} {row.unit}
                         </td>
@@ -376,7 +390,7 @@ export const LorrySettlement: React.FC = () => {
                           <input
                             type="number"
                             min="0"
-                            max={row.loadedQty}
+                            max={row.loadedQty + row.customerReturnQty}
                             value={row.returnedQty}
                             onChange={(e) => updateReturnedQty(index, parseInt(e.target.value, 10) || 0)}
                             className="w-20 sm:w-24 text-center bg-slate-50 border border-slate-200 rounded-xl px-2 py-1 font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"

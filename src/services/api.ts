@@ -320,8 +320,13 @@ export const OrderService = {
     fulfilledPreOrderIds?: string[];
     bottleExchange?: BottleExchangePayload;
   }) => api.post<Order>('/orders', payload).then(r => r.data),
-  updateStatus: (id: string, status: string) =>
-    api.patch<Order>(`/orders/${id}/status`, { status }).then(r => r.data)
+  updateStatus: (id: string, status: string, reason?: string) =>
+    api.patch<Order>(`/orders/${id}/status`, { status, reason }).then(r => r.data),
+  /** Offline bills saved despite a problem, waiting for an admin to check them */
+  getNeedsReview: () =>
+    api.get<(Order & { reviewReason?: string })[]>('/orders/needs-review').then(r => r.data),
+  markReviewed: (id: string) =>
+    api.post<Order>(`/orders/${id}/mark-reviewed`).then(r => r.data)
 };
 
 export interface ChequeStats {

@@ -11,6 +11,10 @@ interface AdminPasscodeModalProps {
   onSwitchToCash?: () => void;
   onSwitchToCheque?: () => void;
   currency?: string;
+  /** Use the PIN pad for something other than the credit stop (e.g. price approval) */
+  title?: string;
+  subtitle?: string;
+  reason?: string;
 }
 
 export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
@@ -20,7 +24,10 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
   onAuthorize,
   onSwitchToCash,
   onSwitchToCheque,
-  currency = 'Rs.'
+  currency = 'Rs.',
+  title,
+  subtitle,
+  reason
 }) => {
   const [passcode, setPasscode] = useState('');
   const [isPasswordMode, setIsPasswordMode] = useState(false);
@@ -30,8 +37,8 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
   if (!isOpen || !customer) return null;
 
   const creditRisk = customer.creditRisk;
-  const aging = creditRisk?.aging;
-  const blockReason = creditRisk?.blockReason || 'Customer has overdue balances or exceeded credit limits.';
+  const aging = reason ? undefined : creditRisk?.aging;
+  const blockReason = reason || creditRisk?.blockReason || 'Customer has overdue balances or exceeded credit limits.';
 
   const handleKeypadPress = (val: string) => {
     setErrorMessage(null);
@@ -85,8 +92,8 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
               <ShieldAlert className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h3 className="font-bold text-base leading-tight">Hard Credit Stop</h3>
-              <p className="text-xs text-rose-100">Credit Invoicing Blocked</p>
+              <h3 className="font-bold text-base leading-tight">{title || 'Hard Credit Stop'}</h3>
+              <p className="text-xs text-rose-100">{subtitle || 'Credit Invoicing Blocked'}</p>
             </div>
           </div>
           <button
@@ -134,7 +141,7 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
           </div>
 
           {/* Quick Alternative: Switch to Cash / Cheque */}
-          <div>
+          {(onSwitchToCash || onSwitchToCheque) && <div>
             <span className="text-[11px] uppercase tracking-wider font-bold text-slate-400 block mb-2">
               Recommended: Collect Cash Instead (No PIN Required)
             </span>
@@ -166,7 +173,7 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
                 </button>
               )}
             </div>
-          </div>
+          </div>}
 
           {/* Divider */}
           <div className="relative flex py-1 items-center">
