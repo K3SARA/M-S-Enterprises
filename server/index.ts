@@ -4,6 +4,7 @@ import cors from 'cors';
 import * as path from 'path';
 import * as fs from 'fs';
 import { prisma } from './prisma';
+import { Prisma } from '@prisma/client';
 import {
   hashPassword,
   verifyPassword,
@@ -281,7 +282,32 @@ const defaultSettings = {
   maxRepExtraDiscountPercent: 0
 };
 
+// Settings live in the database (AppSetting row 'system') so they survive restarts on hosts that
+// wipe their files, such as Render's free plan. The settings file is still written as a copy, and is
+// used when the database has no settings table yet (e.g. an older desktop database).
+const SETTINGS_DB_KEY = 'system';
+let settingsCache: any | null = null;
+
+async function loadSettingsFromDatabase() {
+  try {
+    const row = await prisma.appSetting.findUnique({ where: { key: SETTINGS_DB_KEY } });
+    if (row) {
+      settingsCache = JSON.parse(row.value);
+      console.log('[Settings] Loaded from the database.');
+    } else {
+      // First start with this version: copy the current settings into the database
+      const fromFile = getSettings();
+      await prisma.appSetting.create({ data: { key: SETTINGS_DB_KEY, value: JSON.stringify(fromFile) } });
+      settingsCache = fromFile;
+      console.log('[Settings] Copied into the database.');
+    }
+  } catch (err: any) {
+    console.error('[Settings] Database not available for settings, using the settings file:', err?.message || err);
+  }
+}
+
 function getSettings() {
+  if (settingsCache) return { ...defaultSettings, ...settingsCache };
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
       const data = fs.readFileSync(SETTINGS_FILE, 'utf-8');
@@ -293,7 +319,18 @@ function getSettings() {
   return defaultSettings;
 }
 
-function saveSettings(settings: any) {
+async function saveSettings(settings: any) {
+  settingsCache = { ...settings };
+  try {
+    const value = JSON.stringify(settings);
+    await prisma.appSetting.upsert({
+      where: { key: SETTINGS_DB_KEY },
+      create: { key: SETTINGS_DB_KEY, value },
+      update: { value }
+    });
+  } catch (err: any) {
+    console.error('[Settings] Could not save settings to the database:', err?.message || err);
+  }
   try {
     fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf-8');
   } catch (err) {
@@ -601,6 +638,10 @@ async function enforcePricingLimits(
 
 // Marks an offline bill that was saved despite a problem; see /api/orders/needs-review
 const NEEDS_REVIEW_TAG = '[NEEDS REVIEW:';
+// On a collection receipt: the day sheet whose expected cash includes it
+const DAY_CASH_TAG = 'DAYCASH:';
+// On a settled day sheet: less cash was handed over than expected
+const CASH_SHORT_TAG = '[CASH SHORT:';
 
 // Money is kept to whole cents. Without this, percentage discounts leave fractions such as
 // Rs 0.004 unpaid on a bill the customer paid in full, and that bill later trips the credit stop.
@@ -608,6 +649,42 @@ function round2(value: number): number {
   const n = Number(value);
   if (!isFinite(n)) return 0;
   return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+// Runs one request at a time per key (e.g. one payslip per employee and month), so a double tap
+// or a retried request waits for the first one and then sees what it did. The app runs as a
+// single server, so an in-memory queue is enough.
+const keyedLocks = new Map<string, Promise<void>>();
+async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = keyedLocks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>(resolve => (release = resolve));
+  const tail = previous.then(() => mine);
+  keyedLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (keyedLocks.get(key) === tail) keyedLocks.delete(key);
+  }
+}
+
+// Route middleware: requests with the same key run one after another (held until the response is sent)
+function oneAtATime(keyOf: (req: Request) => string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    withKeyLock(keyOf(req), () => new Promise<void>(resolve => {
+      res.once('finish', resolve);
+      res.once('close', resolve);
+      next();
+    })).catch(next);
+  };
+}
+
+// A whole number that is zero or more (quantities typed by people)
+function wholeQty(value: any): number {
+  const n = parseInt(value, 10);
+  return isFinite(n) && n > 0 ? n : 0;
 }
 
 // Payment status and remaining balance for a bill, ignoring sub-cent differences.
@@ -2158,92 +2235,71 @@ app.get('/api/rep/salary-slip/current', async (req: Request, res: Response) => {
 // ========================================================
 
 // 1. Export complete system snapshot as JSON
+// Backups hold every table and every field, so a restore brings back everything: stock, free
+// stock, price tiers, return credit, bottles, cheque status, purchases, supplier payments, pre-orders,
+// bank, transfers and history. Only the GPS trail is left out (it is very large and not needed).
+const BACKUP_SKIPPED_MODELS = new Set(['LorryLocationHistory', 'AppSetting']);
+
+function prismaModels() {
+  return Prisma.dmmf.datamodel.models;
+}
+function modelDelegateName(modelName: string): string {
+  return modelName.charAt(0).toLowerCase() + modelName.slice(1);
+}
+// Tables in an order where every table comes after the tables it points to
+function backupModelOrder(): string[] {
+  const models = prismaModels().filter(m => !BACKUP_SKIPPED_MODELS.has(m.name));
+  const names = new Set(models.map(m => m.name));
+  const deps = new Map<string, string[]>(models.map(m => [
+    m.name,
+    m.fields
+      .filter(fl => fl.kind === 'object' && (fl.relationFromFields || []).length > 0 && fl.type !== m.name && names.has(fl.type))
+      .map(fl => fl.type)
+  ]));
+  const ordered: string[] = [];
+  const visiting = new Set<string>();
+  const visit = (name: string) => {
+    if (ordered.includes(name) || visiting.has(name)) return;
+    visiting.add(name);
+    for (const d of deps.get(name) || []) visit(d);
+    visiting.delete(name);
+    ordered.push(name);
+  };
+  for (const m of models) visit(m.name);
+  return ordered;
+}
+// The stored fields of a backed-up row, converted for the database (dates from text)
+function backupRowData(modelName: string, row: any, omit: string[] = []): any {
+  const model = prismaModels().find(m => m.name === modelName);
+  const data: any = {};
+  if (!model || !row || typeof row !== 'object') return data;
+  for (const fl of model.fields) {
+    if (fl.kind !== 'scalar' && fl.kind !== 'enum') continue;
+    if (omit.includes(fl.name) || row[fl.name] === undefined) continue;
+    const v = row[fl.name];
+    data[fl.name] = fl.type === 'DateTime' && v !== null ? new Date(v) : v;
+  }
+  return data;
+}
+
 app.get('/api/backup/export', async (_req: Request, res: Response) => {
   try {
-    const settings = getSettings();
-    const [
-      users,
-      suppliers,
-      products,
-      routes,
-      lorries,
-      lorryStocks,
-      customers,
-      loadings,
-      orders,
-      customerPayments,
-      billPaymentAllocations,
-      expenses,
-      recipes,
-      productionRuns,
-      employees,
-      attendances,
-      salaryAdvances,
-      payrolls
-    ] = await Promise.all([
-      prisma.user.findMany(),
-      prisma.supplier.findMany(),
-      prisma.product.findMany(),
-      prisma.route.findMany(),
-      prisma.lorry.findMany(),
-      prisma.lorryStock.findMany(),
-      prisma.customer.findMany(),
-      prisma.lorryLoading.findMany({ include: { items: true } }),
-      prisma.order.findMany({ include: { items: true, returns: true } }),
-      prisma.customerPayment.findMany(),
-      prisma.billPaymentAllocation.findMany(),
-      prisma.expense.findMany(),
-      prisma.recipe.findMany({ include: { items: true } }),
-      prisma.productionRun.findMany({ include: { items: true } }),
-      prisma.employee.findMany(),
-      prisma.attendance.findMany(),
-      prisma.salaryAdvance.findMany(),
-      prisma.payroll.findMany()
-    ]);
+    const tables: Record<string, any[]> = {};
+    const counts: Record<string, number> = {};
+    for (const name of backupModelOrder()) {
+      const rows = await (prisma as any)[modelDelegateName(name)].findMany();
+      tables[name] = rows;
+      counts[name] = rows.length;
+    }
 
     const backupPayload = {
-      version: '1.0.0',
+      version: '2.0.0',
       system: 'M&S Enterprises Management System',
       exportedAt: new Date().toISOString(),
-      counts: {
-        users: users.length,
-        suppliers: suppliers.length,
-        products: products.length,
-        routes: routes.length,
-        lorries: lorries.length,
-        customers: customers.length,
-        loadings: loadings.length,
-        orders: orders.length,
-        payments: customerPayments.length,
-        allocations: billPaymentAllocations.length,
-        expenses: expenses.length,
-        recipes: recipes.length,
-        productionRuns: productionRuns.length,
-        employees: employees.length,
-        attendances: attendances.length,
-        salaryAdvances: salaryAdvances.length,
-        payrolls: payrolls.length
-      },
+      counts,
       data: {
-        settings,
-        users,
-        suppliers,
-        products,
-        routes,
-        lorries,
-        lorryStocks,
-        customers,
-        loadings,
-        orders,
-        customerPayments,
-        billPaymentAllocations,
-        expenses,
-        recipes,
-        productionRuns,
-        employees,
-        attendances,
-        salaryAdvances,
-        payrolls
+        settings: getSettings(),
+        tables
       }
     };
 
@@ -2258,784 +2314,95 @@ app.get('/api/backup/export', async (_req: Request, res: Response) => {
 });
 
 // 2. Ingest and restore JSON snapshot into local database
+// Old backup files (version 1) kept some tables nested inside others; turn them into plain tables
+function backupTablesFromLegacy(data: any): Record<string, any[]> {
+  const arr = (v: any) => (Array.isArray(v) ? v : []);
+  const t: Record<string, any[]> = {
+    Route: arr(data.routes),
+    Lorry: arr(data.lorries),
+    User: arr(data.users),
+    Supplier: arr(data.suppliers),
+    Product: arr(data.products),
+    LorryStock: arr(data.lorryStocks),
+    Customer: arr(data.customers),
+    LorryLoading: arr(data.loadings),
+    LorryLoadingItem: arr(data.loadings).flatMap((l: any) => arr(l.items).map((i: any) => ({ ...i, loadingId: l.id }))),
+    Order: arr(data.orders),
+    OrderItem: arr(data.orders).flatMap((o: any) => arr(o.items).map((i: any) => ({ ...i, orderId: o.id }))),
+    OrderReturn: arr(data.orders).flatMap((o: any) => arr(o.returns).map((r: any) => ({ ...r, orderId: o.id }))),
+    CustomerPayment: arr(data.customerPayments),
+    BillPaymentAllocation: arr(data.billPaymentAllocations),
+    Expense: arr(data.expenses),
+    Recipe: arr(data.recipes),
+    RecipeItem: arr(data.recipes).flatMap((r: any) => arr(r.items).map((i: any) => ({ ...i, recipeId: r.id }))),
+    ProductionRun: arr(data.productionRuns),
+    ProductionRunItem: arr(data.productionRuns).flatMap((p: any) => arr(p.items).map((i: any) => ({ ...i, productionRunId: p.id }))),
+    Employee: arr(data.employees),
+    Attendance: arr(data.attendances),
+    SalaryAdvance: arr(data.salaryAdvances),
+    Payroll: arr(data.payrolls)
+  };
+  return t;
+}
+
 app.post('/api/backup/import', async (req: Request, res: Response) => {
   try {
     const backup = req.body;
-    const data = backup.data || backup;
-    if (!data) {
+    const data = backup?.data || backup;
+    if (!data || typeof data !== 'object') {
       return res.status(400).json({ error: 'Invalid backup format: missing "data" node.' });
     }
+    const tables: Record<string, any[]> = data.tables && typeof data.tables === 'object'
+      ? data.tables
+      : backupTablesFromLegacy(data);
 
-    const {
-      settings,
-      users = [],
-      suppliers = [],
-      products = [],
-      routes = [],
-      lorries = [],
-      lorryStocks = [],
-      customers = [],
-      loadings = [],
-      orders = [],
-      customerPayments = [],
-      billPaymentAllocations = [],
-      expenses = [],
-      recipes = [],
-      productionRuns = [],
-      employees = [],
-      attendances = [],
-      salaryAdvances = [],
-      payrolls = []
-    } = data;
-
-    // 1. Settings
-    if (settings) {
-      saveSettings(settings);
-    }
-
-    // 2. Routes (first, before lorries & customers)
-    for (const r of routes) {
-      await prisma.route.upsert({
-        where: { id: r.id },
-        update: { code: r.code, name: r.name, description: r.description },
-        create: { id: r.id, code: r.code, name: r.name, description: r.description }
-      });
-    }
-
-    // 3. Lorries
-    for (const l of lorries) {
-      await prisma.lorry.upsert({
-        where: { id: l.id },
-        update: {
-          vehicleNumber: l.vehicleNumber,
-          driverName: l.driverName,
-          driverPhone: l.driverPhone,
-          routeId: l.routeId || null,
-          status: l.status || 'ACTIVE'
-        },
-        create: {
-          id: l.id,
-          vehicleNumber: l.vehicleNumber,
-          driverName: l.driverName,
-          driverPhone: l.driverPhone,
-          routeId: l.routeId || null,
-          status: l.status || 'ACTIVE'
-        }
-      });
-    }
-
-    // 4. Users
-    for (const u of users) {
-      await prisma.user.upsert({
-        where: { username: u.username },
-        update: {
-          password: await preparePasswordForStorage(String(u.password)),
-          fullName: u.fullName,
-          role: u.role || 'REP',
-          phone: u.phone || null,
-          lorryId: u.lorryId || null,
-          status: u.status || 'ACTIVE',
-          monthlyTarget: Number(u.monthlyTarget) || 0,
-          dailyTarget: Number(u.dailyTarget) || 0,
-          targetNewClients: Number(u.targetNewClients) || 0
-        },
-        create: {
-          id: u.id,
-          username: u.username,
-          password: await preparePasswordForStorage(String(u.password)),
-          fullName: u.fullName,
-          role: u.role || 'REP',
-          phone: u.phone || null,
-          lorryId: u.lorryId || null,
-          status: u.status || 'ACTIVE',
-          monthlyTarget: Number(u.monthlyTarget) || 0,
-          dailyTarget: Number(u.dailyTarget) || 0,
-          targetNewClients: Number(u.targetNewClients) || 0
-        }
-      });
-    }
-
-    // 5. Suppliers
-    for (const s of suppliers) {
-      await prisma.supplier.upsert({
-        where: { id: s.id },
-        update: {
-          code: s.code,
-          name: s.name,
-          contactPerson: s.contactPerson || null,
-          phone: s.phone,
-          email: s.email || null,
-          address: s.address || null,
-          city: s.city || 'Colombo',
-          paymentTerms: s.paymentTerms || 'NET 30',
-          outstandingBalance: s.outstandingBalance || 0
-        },
-        create: {
-          id: s.id,
-          code: s.code,
-          name: s.name,
-          contactPerson: s.contactPerson || null,
-          phone: s.phone,
-          email: s.email || null,
-          address: s.address || null,
-          city: s.city || 'Colombo',
-          paymentTerms: s.paymentTerms || 'NET 30',
-          outstandingBalance: s.outstandingBalance || 0
-        }
-      });
-    }
-
-    // 6. Products
-    for (const p of products) {
-      await prisma.product.upsert({
-        where: { id: p.id },
-        update: {
-          sku: p.sku,
-          name: p.name,
-          category: p.category,
-          unit: p.unit,
-          unitPrice: p.unitPrice,
-          costPrice: p.costPrice,
-          currentStock: p.currentStock,
-          minStockAlert: p.minStockAlert,
-          freeRatioBuy: p.freeRatioBuy || 0,
-          freeRatioGet: p.freeRatioGet || 0,
-          isRawMaterial: p.isRawMaterial || false,
-          supplierId: p.supplierId || null
-        },
-        create: {
-          id: p.id,
-          sku: p.sku,
-          name: p.name,
-          category: p.category,
-          unit: p.unit,
-          unitPrice: p.unitPrice,
-          costPrice: p.costPrice,
-          currentStock: p.currentStock,
-          minStockAlert: p.minStockAlert,
-          freeRatioBuy: p.freeRatioBuy || 0,
-          freeRatioGet: p.freeRatioGet || 0,
-          isRawMaterial: p.isRawMaterial || false,
-          supplierId: p.supplierId || null
-        }
-      });
-    }
-
-    // 7. Lorry Stocks
-    for (const ls of lorryStocks) {
-      await prisma.lorryStock.upsert({
-        where: {
-          lorryId_productId: {
-            lorryId: ls.lorryId,
-            productId: ls.productId
+    const importedCounts: Record<string, number> = {};
+    // All or nothing: if any row fails, the database is left exactly as it was
+    await prisma.$transaction(async (tx) => {
+      const db = tx as any;
+      for (const name of backupModelOrder()) {
+        const rows = Array.isArray(tables[name]) ? tables[name] : [];
+        if (rows.length === 0) continue;
+        const delegate = db[modelDelegateName(name)];
+        for (const row of rows) {
+          if (name === 'User') {
+            // Users are matched by username; passwords are stored hashed
+            const userData = backupRowData('User', row, ['id', 'username', 'password']);
+            const password = await preparePasswordForStorage(String(row.password));
+            await delegate.upsert({
+              where: { username: row.username },
+              update: { ...userData, password },
+              create: { ...userData, id: row.id, username: row.username, password }
+            });
+            continue;
           }
-        },
-        update: { quantity: ls.quantity },
-        create: {
-          id: ls.id,
-          lorryId: ls.lorryId,
-          productId: ls.productId,
-          quantity: ls.quantity
-        }
-      });
-    }
-
-    // 8. Customers
-    for (const c of customers) {
-      await prisma.customer.upsert({
-        where: { id: c.id },
-        update: {
-          code: c.code,
-          name: c.name,
-          companyName: c.companyName || null,
-          phone: c.phone,
-          deliveryAddress: c.deliveryAddress,
-          city: c.city || 'Local',
-          routeId: c.routeId || null,
-          pricingTier: c.pricingTier || 'STANDARD',
-          creditLimit: c.creditLimit || 50000,
-          discountPercentage: c.discountPercentage || 0,
-          outstandingBalance: c.outstandingBalance || 0,
-          maxCreditInvoices: c.maxCreditInvoices || 1
-        },
-        create: {
-          id: c.id,
-          code: c.code,
-          name: c.name,
-          companyName: c.companyName || null,
-          phone: c.phone,
-          deliveryAddress: c.deliveryAddress,
-          city: c.city || 'Local',
-          routeId: c.routeId || null,
-          pricingTier: c.pricingTier || 'STANDARD',
-          creditLimit: c.creditLimit || 50000,
-          discountPercentage: c.discountPercentage || 0,
-          outstandingBalance: c.outstandingBalance || 0,
-          maxCreditInvoices: c.maxCreditInvoices || 1
-        }
-      });
-    }
-
-    // 9. Loadings and Loading Items
-    for (const ld of loadings) {
-      await prisma.lorryLoading.upsert({
-        where: { id: ld.id },
-        update: {
-          loadingNumber: ld.loadingNumber,
-          lorryId: ld.lorryId,
-          routeId: ld.routeId || null,
-          date: new Date(ld.date),
-          status: ld.status || 'LOADED',
-          notes: ld.notes || null,
-          totalLoadedItems: ld.totalLoadedItems || 0,
-          totalSoldItems: ld.totalSoldItems || 0,
-          totalFreeItems: ld.totalFreeItems || 0,
-          totalReturnedItems: ld.totalReturnedItems || 0,
-          totalSalesAmount: ld.totalSalesAmount || 0,
-          cashCollected: ld.cashCollected || 0
-        },
-        create: {
-          id: ld.id,
-          loadingNumber: ld.loadingNumber,
-          lorryId: ld.lorryId,
-          routeId: ld.routeId || null,
-          date: new Date(ld.date),
-          status: ld.status || 'LOADED',
-          notes: ld.notes || null,
-          totalLoadedItems: ld.totalLoadedItems || 0,
-          totalSoldItems: ld.totalSoldItems || 0,
-          totalFreeItems: ld.totalFreeItems || 0,
-          totalReturnedItems: ld.totalReturnedItems || 0,
-          totalSalesAmount: ld.totalSalesAmount || 0,
-          cashCollected: ld.cashCollected || 0
-        }
-      });
-
-      if (Array.isArray(ld.items)) {
-        for (const item of ld.items) {
-          await prisma.lorryLoadingItem.upsert({
-            where: { id: item.id },
-            update: {
-              loadingId: ld.id,
-              productId: item.productId,
-              loadedQty: item.loadedQty || 0,
-              soldQty: item.soldQty || 0,
-              freeQty: item.freeQty || 0,
-              returnedQty: item.returnedQty || 0,
-              discrepancyQty: item.discrepancyQty || 0
-            },
-            create: {
-              id: item.id,
-              loadingId: ld.id,
-              productId: item.productId,
-              loadedQty: item.loadedQty || 0,
-              soldQty: item.soldQty || 0,
-              freeQty: item.freeQty || 0,
-              returnedQty: item.returnedQty || 0,
-              discrepancyQty: item.discrepancyQty || 0
-            }
+          let where: any = { id: row.id };
+          if (name === 'LorryStock') where = { lorryId_productId: { lorryId: row.lorryId, productId: row.productId } };
+          if (name === 'Attendance') where = { employeeId_date: { employeeId: row.employeeId, date: new Date(row.date) } };
+          if (name === 'ProductPriceTier') where = { productId_minQty: { productId: row.productId, minQty: row.minQty } };
+          await delegate.upsert({
+            where,
+            update: backupRowData(name, row, ['id']),
+            create: backupRowData(name, row)
           });
         }
+        importedCounts[name] = rows.length;
       }
-    }
+    }, { timeout: 15 * 60 * 1000, maxWait: 60 * 1000 });
 
-    // 10. Orders & Order Items
-    for (const ord of orders) {
-      await prisma.order.upsert({
-        where: { id: ord.id },
-        update: {
-          orderNumber: ord.orderNumber,
-          paperBillNumber: ord.paperBillNumber || null,
-          customerId: ord.customerId,
-          lorryId: ord.lorryId || null,
-          routeId: ord.routeId || null,
-          subtotal: ord.subtotal || 0,
-          discountAmount: ord.discountAmount || 0,
-          taxAmount: ord.taxAmount || 0,
-          netTotal: ord.netTotal || 0,
-          cashReceived: ord.cashReceived || 0,
-          paidAmount: ord.paidAmount || 0,
-          balanceAmount: ord.balanceAmount || 0,
-          paymentMethod: ord.paymentMethod || 'CASH',
-          paymentStatus: ord.paymentStatus || 'PAID',
-          status: ord.status || 'COMPLETED',
-          notes: ord.notes || null,
-          createdAt: new Date(ord.createdAt)
-        },
-        create: {
-          id: ord.id,
-          orderNumber: ord.orderNumber,
-          paperBillNumber: ord.paperBillNumber || null,
-          customerId: ord.customerId,
-          lorryId: ord.lorryId || null,
-          routeId: ord.routeId || null,
-          subtotal: ord.subtotal || 0,
-          discountAmount: ord.discountAmount || 0,
-          taxAmount: ord.taxAmount || 0,
-          netTotal: ord.netTotal || 0,
-          cashReceived: ord.cashReceived || 0,
-          paidAmount: ord.paidAmount || 0,
-          balanceAmount: ord.balanceAmount || 0,
-          paymentMethod: ord.paymentMethod || 'CASH',
-          paymentStatus: ord.paymentStatus || 'PAID',
-          status: ord.status || 'COMPLETED',
-          notes: ord.notes || null,
-          createdAt: new Date(ord.createdAt)
-        }
-      });
-
-      if (Array.isArray(ord.items)) {
-        for (const it of ord.items) {
-          await prisma.orderItem.upsert({
-            where: { id: it.id },
-            update: {
-              orderId: ord.id,
-              productId: it.productId,
-              unitPrice: it.unitPrice || 0,
-              quantity: it.quantity || 1,
-              freeQuantity: it.freeQuantity || 0,
-              lineTotal: it.lineTotal || 0
-            },
-            create: {
-              id: it.id,
-              orderId: ord.id,
-              productId: it.productId,
-              unitPrice: it.unitPrice || 0,
-              quantity: it.quantity || 1,
-              freeQuantity: it.freeQuantity || 0,
-              lineTotal: it.lineTotal || 0
-            }
-          });
-        }
-      }
-
-      if (Array.isArray(ord.returns)) {
-        for (const ret of ord.returns) {
-          await prisma.orderReturn.upsert({
-            where: { id: ret.id },
-            update: {
-              orderId: ord.id,
-              productId: ret.productId,
-              quantity: ret.quantity || 0,
-              unitPrice: ret.unitPrice || 0,
-              total: ret.total || 0,
-              returnType: ret.returnType || 'DAMAGE',
-              reason: ret.reason || null
-            },
-            create: {
-              id: ret.id,
-              orderId: ord.id,
-              productId: ret.productId,
-              quantity: ret.quantity || 0,
-              unitPrice: ret.unitPrice || 0,
-              total: ret.total || 0,
-              returnType: ret.returnType || 'DAMAGE',
-              reason: ret.reason || null
-            }
-          });
-        }
-      }
-    }
-
-    // 11. Customer Payments
-    for (const cp of customerPayments) {
-      await prisma.customerPayment.upsert({
-        where: { id: cp.id },
-        update: {
-          receiptNumber: cp.receiptNumber,
-          customerId: cp.customerId,
-          lorryId: cp.lorryId || null,
-          amount: cp.amount,
-          paymentMethod: cp.paymentMethod || 'CASH',
-          chequeNumber: cp.chequeNumber || null,
-          bankName: cp.bankName || null,
-          reference: cp.reference || null,
-          notes: cp.notes || null,
-          collectedBy: cp.collectedBy || null,
-          createdAt: new Date(cp.createdAt)
-        },
-        create: {
-          id: cp.id,
-          receiptNumber: cp.receiptNumber,
-          customerId: cp.customerId,
-          lorryId: cp.lorryId || null,
-          amount: cp.amount,
-          paymentMethod: cp.paymentMethod || 'CASH',
-          chequeNumber: cp.chequeNumber || null,
-          bankName: cp.bankName || null,
-          reference: cp.reference || null,
-          notes: cp.notes || null,
-          collectedBy: cp.collectedBy || null,
-          createdAt: new Date(cp.createdAt)
-        }
-      });
-    }
-
-    // 11.1 Bill Payment Allocations
-    for (const bpa of billPaymentAllocations) {
-      await prisma.billPaymentAllocation.upsert({
-        where: { id: bpa.id },
-        update: {
-          paymentId: bpa.paymentId,
-          orderId: bpa.orderId,
-          amount: bpa.amount
-        },
-        create: {
-          id: bpa.id,
-          paymentId: bpa.paymentId,
-          orderId: bpa.orderId,
-          amount: bpa.amount
-        }
-      });
-    }
-
-    // 12. Expenses
-    for (const exp of expenses) {
-      await prisma.expense.upsert({
-        where: { id: exp.id },
-        update: {
-          expenseNumber: exp.expenseNumber,
-          category: exp.category,
-          title: exp.title,
-          amount: exp.amount,
-          paymentMethod: exp.paymentMethod || 'CASH',
-          referenceNumber: exp.referenceNumber || null,
-          paidTo: exp.paidTo || null,
-          notes: exp.notes || null,
-          lorryId: exp.lorryId || null,
-          date: new Date(exp.date),
-          createdAt: new Date(exp.createdAt)
-        },
-        create: {
-          id: exp.id,
-          expenseNumber: exp.expenseNumber,
-          category: exp.category,
-          title: exp.title,
-          amount: exp.amount,
-          paymentMethod: exp.paymentMethod || 'CASH',
-          referenceNumber: exp.referenceNumber || null,
-          paidTo: exp.paidTo || null,
-          notes: exp.notes || null,
-          lorryId: exp.lorryId || null,
-          date: new Date(exp.date),
-          createdAt: new Date(exp.createdAt)
-        }
-      });
-    }
-
-
-
-    // 13. Recipes & Recipe Items
-    for (const r of recipes) {
-      await prisma.recipe.upsert({
-        where: { id: r.id },
-        update: {
-          code: r.code,
-          name: r.name,
-          productId: r.productId,
-          outputYield: r.outputYield || 1,
-          estimatedOverheadCost: r.estimatedOverheadCost || 0,
-          notes: r.notes || null
-        },
-        create: {
-          id: r.id,
-          code: r.code,
-          name: r.name,
-          productId: r.productId,
-          outputYield: r.outputYield || 1,
-          estimatedOverheadCost: r.estimatedOverheadCost || 0,
-          notes: r.notes || null
-        }
-      });
-
-      if (Array.isArray(r.items)) {
-        for (const item of r.items) {
-          await prisma.recipeItem.upsert({
-            where: { id: item.id },
-            update: {
-              recipeId: r.id,
-              componentProductId: item.componentProductId,
-              quantity: item.quantity,
-              notes: item.notes || null
-            },
-            create: {
-              id: item.id,
-              recipeId: r.id,
-              componentProductId: item.componentProductId,
-              quantity: item.quantity,
-              notes: item.notes || null
-            }
-          });
-        }
-      }
-    }
-
-    // 14. Production Runs & Items
-    for (const pr of productionRuns) {
-      await prisma.productionRun.upsert({
-        where: { id: pr.id },
-        update: {
-          batchNumber: pr.batchNumber,
-          recipeId: pr.recipeId,
-          targetQuantity: pr.targetQuantity,
-          actualQuantity: pr.actualQuantity || 0,
-          status: pr.status || 'COMPLETED',
-          totalRawMaterialCost: pr.totalRawMaterialCost || 0,
-          overheadCost: pr.overheadCost || 0,
-          totalProductionCost: pr.totalProductionCost || 0,
-          unitCost: pr.unitCost || 0,
-          producedBy: pr.producedBy || null,
-          notes: pr.notes || null,
-          startDate: new Date(pr.startDate),
-          completedAt: pr.completedAt ? new Date(pr.completedAt) : null
-        },
-        create: {
-          id: pr.id,
-          batchNumber: pr.batchNumber,
-          recipeId: pr.recipeId,
-          targetQuantity: pr.targetQuantity,
-          actualQuantity: pr.actualQuantity || 0,
-          status: pr.status || 'COMPLETED',
-          totalRawMaterialCost: pr.totalRawMaterialCost || 0,
-          overheadCost: pr.overheadCost || 0,
-          totalProductionCost: pr.totalProductionCost || 0,
-          unitCost: pr.unitCost || 0,
-          producedBy: pr.producedBy || null,
-          notes: pr.notes || null,
-          startDate: new Date(pr.startDate),
-          completedAt: pr.completedAt ? new Date(pr.completedAt) : null
-        }
-      });
-
-      if (Array.isArray(pr.items)) {
-        for (const it of pr.items) {
-          await prisma.productionRunItem.upsert({
-            where: { id: it.id },
-            update: {
-              productionRunId: pr.id,
-              productId: it.productId,
-              plannedQuantity: it.plannedQuantity,
-              actualQuantity: it.actualQuantity,
-              unitCost: it.unitCost,
-              lineCost: it.lineCost
-            },
-            create: {
-              id: it.id,
-              productionRunId: pr.id,
-              productId: it.productId,
-              plannedQuantity: it.plannedQuantity,
-              actualQuantity: it.actualQuantity,
-              unitCost: it.unitCost,
-              lineCost: it.lineCost
-            }
-          });
-        }
-      }
-    }
-
-    // 15. Employees
-    for (const emp of employees) {
-      await prisma.employee.upsert({
-        where: { id: emp.id },
-        update: {
-          employeeNumber: emp.employeeNumber,
-          fullName: emp.fullName,
-          callingName: emp.callingName || null,
-          nicNumber: emp.nicNumber || null,
-          phone: emp.phone,
-          address: emp.address || null,
-          designation: emp.designation,
-          department: emp.department || 'SALES_FLEET',
-          employmentType: emp.employmentType || 'FULL_TIME',
-          joinDate: new Date(emp.joinDate || Date.now()),
-          status: emp.status || 'ACTIVE',
-          basicSalary: emp.basicSalary || 0,
-          dailyRate: emp.dailyRate || 0,
-          otHourlyRate: emp.otHourlyRate || 0,
-          allowances: emp.allowances || 0,
-          commissionRate: emp.commissionRate || 0,
-          bankName: emp.bankName || null,
-          branchName: emp.branchName || null,
-          accountNumber: emp.accountNumber || null,
-          epfNumber: emp.epfNumber || null,
-          userId: emp.userId || null,
-          lorryId: emp.lorryId || null,
-          notes: emp.notes || null
-        },
-        create: {
-          id: emp.id,
-          employeeNumber: emp.employeeNumber,
-          fullName: emp.fullName,
-          callingName: emp.callingName || null,
-          nicNumber: emp.nicNumber || null,
-          phone: emp.phone,
-          address: emp.address || null,
-          designation: emp.designation,
-          department: emp.department || 'SALES_FLEET',
-          employmentType: emp.employmentType || 'FULL_TIME',
-          joinDate: new Date(emp.joinDate || Date.now()),
-          status: emp.status || 'ACTIVE',
-          basicSalary: emp.basicSalary || 0,
-          dailyRate: emp.dailyRate || 0,
-          otHourlyRate: emp.otHourlyRate || 0,
-          allowances: emp.allowances || 0,
-          commissionRate: emp.commissionRate || 0,
-          bankName: emp.bankName || null,
-          branchName: emp.branchName || null,
-          accountNumber: emp.accountNumber || null,
-          epfNumber: emp.epfNumber || null,
-          userId: emp.userId || null,
-          lorryId: emp.lorryId || null,
-          notes: emp.notes || null
-        }
-      });
-    }
-
-    // 16. Attendances
-    for (const att of attendances) {
-      await prisma.attendance.upsert({
-        where: { id: att.id },
-        update: {
-          employeeId: att.employeeId,
-          date: new Date(att.date),
-          status: att.status || 'PRESENT',
-          checkInTime: att.checkInTime || null,
-          checkOutTime: att.checkOutTime || null,
-          otHours: att.otHours || 0,
-          notes: att.notes || null
-        },
-        create: {
-          id: att.id,
-          employeeId: att.employeeId,
-          date: new Date(att.date),
-          status: att.status || 'PRESENT',
-          checkInTime: att.checkInTime || null,
-          checkOutTime: att.checkOutTime || null,
-          otHours: att.otHours || 0,
-          notes: att.notes || null
-        }
-      });
-    }
-
-    // 17. Salary Advances
-    for (const adv of salaryAdvances) {
-      await prisma.salaryAdvance.upsert({
-        where: { id: adv.id },
-        update: {
-          advanceNumber: adv.advanceNumber,
-          employeeId: adv.employeeId,
-          amount: adv.amount,
-          date: new Date(adv.date),
-          reason: adv.reason || null,
-          paymentMethod: adv.paymentMethod || 'CASH',
-          status: adv.status || 'PENDING',
-          payrollId: adv.payrollId || null,
-          notes: adv.notes || null
-        },
-        create: {
-          id: adv.id,
-          advanceNumber: adv.advanceNumber,
-          employeeId: adv.employeeId,
-          amount: adv.amount,
-          date: new Date(adv.date),
-          reason: adv.reason || null,
-          paymentMethod: adv.paymentMethod || 'CASH',
-          status: adv.status || 'PENDING',
-          payrollId: adv.payrollId || null,
-          notes: adv.notes || null
-        }
-      });
-    }
-
-    // 18. Payrolls
-    for (const pay of payrolls) {
-      await prisma.payroll.upsert({
-        where: { id: pay.id },
-        update: {
-          payslipNumber: pay.payslipNumber,
-          employeeId: pay.employeeId,
-          month: pay.month,
-          year: pay.year,
-          workedDays: pay.workedDays || 0,
-          absentDays: pay.absentDays || 0,
-          leaveDays: pay.leaveDays || 0,
-          otHours: pay.otHours || 0,
-          basicSalary: pay.basicSalary || 0,
-          otAmount: pay.otAmount || 0,
-          allowances: pay.allowances || 0,
-          salesCommission: pay.salesCommission || 0,
-          performanceBonus: pay.performanceBonus || 0,
-          grossEarnings: pay.grossEarnings || 0,
-          advancesDeducted: pay.advancesDeducted || 0,
-          epfDeduction: pay.epfDeduction || 0,
-          employerEpf: pay.employerEpf || 0,
-          employerEtf: pay.employerEtf || 0,
-          otherDeductions: pay.otherDeductions || 0,
-          totalDeductions: pay.totalDeductions || 0,
-          netPayable: pay.netPayable || 0,
-          paymentStatus: pay.paymentStatus || 'PAID',
-          paymentMethod: pay.paymentMethod || 'CASH',
-          paidAt: pay.paidAt ? new Date(pay.paidAt) : null,
-          expenseId: pay.expenseId || null,
-          notes: pay.notes || null
-        },
-        create: {
-          id: pay.id,
-          payslipNumber: pay.payslipNumber,
-          employeeId: pay.employeeId,
-          month: pay.month,
-          year: pay.year,
-          workedDays: pay.workedDays || 0,
-          absentDays: pay.absentDays || 0,
-          leaveDays: pay.leaveDays || 0,
-          otHours: pay.otHours || 0,
-          basicSalary: pay.basicSalary || 0,
-          otAmount: pay.otAmount || 0,
-          allowances: pay.allowances || 0,
-          salesCommission: pay.salesCommission || 0,
-          performanceBonus: pay.performanceBonus || 0,
-          grossEarnings: pay.grossEarnings || 0,
-          advancesDeducted: pay.advancesDeducted || 0,
-          epfDeduction: pay.epfDeduction || 0,
-          employerEpf: pay.employerEpf || 0,
-          employerEtf: pay.employerEtf || 0,
-          otherDeductions: pay.otherDeductions || 0,
-          totalDeductions: pay.totalDeductions || 0,
-          netPayable: pay.netPayable || 0,
-          paymentStatus: pay.paymentStatus || 'PAID',
-          paymentMethod: pay.paymentMethod || 'CASH',
-          paidAt: pay.paidAt ? new Date(pay.paidAt) : null,
-          expenseId: pay.expenseId || null,
-          notes: pay.notes || null
-        }
-      });
+    // Settings last, only once the data is safely in
+    if (data.settings) {
+      await saveSettings({ ...getSettings(), ...data.settings });
     }
 
     return res.json({
       success: true,
-      message: 'Cloud backup successfully restored into database!',
-      importedCounts: {
-        users: users.length,
-        suppliers: suppliers.length,
-        products: products.length,
-        routes: routes.length,
-        lorries: lorries.length,
-        customers: customers.length,
-        loadings: loadings.length,
-        orders: orders.length,
-        payments: customerPayments.length,
-        expenses: expenses.length,
-        recipes: recipes.length,
-        productionRuns: productionRuns.length,
-        employees: employees.length,
-        attendances: attendances.length,
-        salaryAdvances: salaryAdvances.length,
-        payrolls: payrolls.length
-      }
+      message: 'Backup restored. Everything in the file is back in the database.',
+      importedCounts
     });
   } catch (err: any) {
     console.error('[Backup Import Error]', err);
-    return res.status(500).json({ error: 'Failed to restore backup: ' + err.message });
+    return res.status(500).json({ error: 'Failed to restore backup. Nothing was changed. Details: ' + err.message });
   }
 });
 
@@ -3092,7 +2459,7 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
     });
 
     if (resetSettings) {
-      saveSettings(defaultSettings);
+      await saveSettings(defaultSettings);
     }
 
     return res.json({
@@ -3319,23 +2686,24 @@ app.post('/api/products', async (req: Request, res: Response) => {
 app.put('/api/products/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { sku, barcode, name, category, unit, unitPrice, costPrice, freeStock, minStockAlert, freeRatioBuy, freeRatioGet, isRawMaterial, isReturnableBottle, bottlesPerUnit, bottleDepositFee, supplierId, priceTiers } = req.body;
+    const { sku, barcode, name, category, unit, unitPrice, costPrice, minStockAlert, freeRatioBuy, freeRatioGet, isRawMaterial, isReturnableBottle, bottlesPerUnit, bottleDepositFee, supplierId, priceTiers } = req.body;
     const isRaw = isRawMaterial !== undefined ? Boolean(isRawMaterial) : undefined;
 
+    const updated = await prisma.$transaction(async (tx) => {
     if (priceTiers !== undefined && Array.isArray(priceTiers)) {
       const validTiers = priceTiers
         .map((t: any) => ({ minQty: parseInt(t.minQty, 10), unitPrice: parseFloat(t.unitPrice) }))
         .filter((t: any) => t.minQty > 1 && t.unitPrice > 0);
 
-      await prisma.productPriceTier.deleteMany({ where: { productId: id } });
+      await tx.productPriceTier.deleteMany({ where: { productId: id } });
       if (validTiers.length > 0) {
-        await prisma.productPriceTier.createMany({
+        await tx.productPriceTier.createMany({
           data: validTiers.map(t => ({ productId: id, minQty: t.minQty, unitPrice: t.unitPrice }))
         });
       }
     }
 
-    const updated = await (prisma.product as any).update({
+    return (tx.product as any).update({
       where: { id },
       data: {
         sku: sku?.trim().toUpperCase(),
@@ -3345,7 +2713,7 @@ app.put('/api/products/:id', async (req: Request, res: Response) => {
         unit: unit?.trim(),
         unitPrice: isRaw ? 0 : (unitPrice !== undefined ? parseFloat(unitPrice) : undefined),
         costPrice: costPrice !== undefined ? parseFloat(costPrice) : undefined,
-        freeStock: freeStock !== undefined ? parseInt(freeStock, 10) : undefined,
+        // Free stock is not changed here: the edit form may hold an old number. Use stock adjust.
         minStockAlert: minStockAlert !== undefined ? parseInt(minStockAlert, 10) : undefined,
         freeRatioBuy: isRaw ? 0 : (freeRatioBuy !== undefined ? parseInt(freeRatioBuy, 10) : undefined),
         freeRatioGet: isRaw ? 0 : (freeRatioGet !== undefined ? parseInt(freeRatioGet, 10) : undefined),
@@ -3361,6 +2729,7 @@ app.put('/api/products/:id', async (req: Request, res: Response) => {
           orderBy: { minQty: 'desc' }
         }
       }
+    });
     });
 
     res.json(updated);
@@ -3761,29 +3130,112 @@ app.put('/api/suppliers/:id', async (req: Request, res: Response) => {
   }
 });
 
-// Record supplier payment (settles outstanding balance owed)
-app.post('/api/suppliers/:id/payments', async (req: Request, res: Response) => {
+// Record supplier payment (settles outstanding balance owed). Paid against unpaid GRNs, oldest first.
+app.post('/api/suppliers/:id/payments', oneAtATime(req => `supplier:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { amount } = req.body;
-    const payAmount = parseFloat(amount);
+    const { amount, paymentMethod, notes } = req.body;
+    const payAmount = round2(parseFloat(amount));
 
     if (isNaN(payAmount) || payAmount <= 0) {
       return res.status(400).json({ error: 'Valid positive payment amount required.' });
     }
 
     const supplier = await prisma.supplier.findUniqueOrThrow({ where: { id } });
-    const updated = await prisma.supplier.update({
-      where: { id },
-      data: {
-        outstandingBalance: { decrement: payAmount }
+    const owed = round2(supplier.outstandingBalance || 0);
+    if (payAmount > owed + 0.009) {
+      return res.status(400).json({ error: `That is more than you owe ${supplier.name} (Rs. ${owed.toFixed(2)}).` });
+    }
+    const paidBy = req.authUser?.id
+      ? (await prisma.user.findUnique({ where: { id: req.authUser.id } }))?.fullName || null
+      : null;
+
+    const result = await prisma.$transaction(async (tx) => {
+      let remaining = payAmount;
+      const allocations: { purchaseOrderId: string; orderNumber: string; amount: number }[] = [];
+      const openGrns = await tx.purchaseOrder.findMany({
+        where: { supplierId: id, paymentStatus: { in: ['UNPAID', 'PARTIAL'] }, status: { not: 'CANCELLED' } },
+        orderBy: { date: 'asc' }
+      });
+      for (const po of openGrns) {
+        if (remaining <= 0) break;
+        const due = round2(po.totalAmount - (po.paidAmount || 0));
+        if (due <= 0) continue;
+        const apply = round2(Math.min(due, remaining));
+        remaining = round2(remaining - apply);
+        const newPaid = round2((po.paidAmount || 0) + apply);
+        await tx.purchaseOrder.update({
+          where: { id: po.id },
+          data: { paidAmount: newPaid, paymentStatus: billPaymentState(po.totalAmount, newPaid).status }
+        });
+        allocations.push({ purchaseOrderId: po.id, orderNumber: po.orderNumber, amount: apply });
       }
+
+      const payment = await tx.supplierPayment.create({
+        data: {
+          paymentNumber: await nextSequenceNumber(tx, 'supplierPayment', 'paymentNumber', `SPAY-${businessDateStr()}-`, 4),
+          supplierId: id,
+          amount: payAmount,
+          paymentMethod: paymentMethod || 'BANK_TRANSFER',
+          notes: notes?.trim() || null,
+          allocations: JSON.stringify(allocations),
+          paidBy
+        }
+      });
+      const updated = await tx.supplier.update({
+        where: { id },
+        data: { outstandingBalance: round2(owed - payAmount) }
+      });
+      return { payment, supplier: updated };
     });
 
     res.json({
-      message: `Payment of ${payAmount} recorded for ${supplier.name}.`,
-      supplier: updated
+      message: `Payment of ${payAmount} recorded for ${supplier.name} (${result.payment.paymentNumber}).`,
+      supplier: result.supplier,
+      payment: result.payment
     });
+  } catch (error: any) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Payments made to a supplier, newest first
+app.get('/api/suppliers/:id/payments', async (req: Request, res: Response) => {
+  try {
+    const payments = await prisma.supplierPayment.findMany({
+      where: { supplierId: req.params.id },
+      orderBy: { createdAt: 'desc' }
+    });
+    res.json(payments);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Undo a supplier payment: the GRNs and the amount owed go back to how they were
+app.delete('/api/supplier-payments/:id', async (req: Request, res: Response) => {
+  try {
+    const payment = await prisma.supplierPayment.findUnique({ where: { id: req.params.id } });
+    if (!payment) return res.status(404).json({ error: 'Payment not found.' });
+    await withKeyLock(`supplier:${payment.supplierId}`, () => prisma.$transaction(async (tx) => {
+      let allocations: { purchaseOrderId: string; amount: number }[] = [];
+      try { allocations = JSON.parse(payment.allocations || '[]'); } catch { allocations = []; }
+      for (const a of allocations) {
+        const po = await tx.purchaseOrder.findUnique({ where: { id: a.purchaseOrderId } });
+        if (!po) continue;
+        const newPaid = round2(Math.max(0, (po.paidAmount || 0) - a.amount));
+        await tx.purchaseOrder.update({
+          where: { id: po.id },
+          data: { paidAmount: newPaid, paymentStatus: billPaymentState(po.totalAmount, newPaid).status }
+        });
+      }
+      await tx.supplier.update({
+        where: { id: payment.supplierId },
+        data: { outstandingBalance: { increment: payment.amount } }
+      });
+      await tx.supplierPayment.delete({ where: { id: payment.id } });
+    }));
+    res.json({ message: `Payment ${payment.paymentNumber} undone. Rs. ${payment.amount.toFixed(2)} is owed to the supplier again.` });
   } catch (error: any) {
     res.status(400).json({ error: error.message });
   }
@@ -3853,7 +3305,7 @@ app.get('/api/purchase-orders', async (req: Request, res: Response) => {
 });
 
 // Create Inbound Goods Received Note (GRN) - DIRECTLY WIRED WITH WAREHOUSE STOCK
-app.post('/api/purchase-orders', async (req: Request, res: Response) => {
+app.post('/api/purchase-orders', oneAtATime(req => `supplier:${req.body?.supplierId}`), async (req: Request, res: Response) => {
   try {
     const {
       supplierId,
@@ -3901,9 +3353,36 @@ app.post('/api/purchase-orders', async (req: Request, res: Response) => {
         throw new Error('Please specify valid product quantities and unit costs.');
       }
 
-      const totalAmount = subtotal;
-      const actualPaid = parseFloat(paidAmount !== undefined ? paidAmount : (paymentStatus === 'PAID' ? totalAmount : 0)) || 0;
-      const actualPaymentStatus = paymentStatus || (actualPaid >= totalAmount ? 'PAID' : actualPaid > 0 ? 'PARTIAL' : 'UNPAID');
+      // The same supplier invoice must not be received twice (that would double the stock and the debt)
+      const invoiceNo = (supplierInvoiceNumber || '').trim();
+      if (invoiceNo) {
+        const sameInvoice = (await tx.purchaseOrder.findMany({
+          where: { supplierId, supplierInvoiceNumber: { not: null }, status: { not: 'CANCELLED' } },
+          select: { orderNumber: true, supplierInvoiceNumber: true }
+        })).find(po => (po.supplierInvoiceNumber || '').trim().toLowerCase() === invoiceNo.toLowerCase());
+        if (sameInvoice) {
+          throw new Error(`Supplier invoice ${invoiceNo} from ${supplier.name} is already entered as ${sameInvoice.orderNumber}. Nothing was added.`);
+        }
+      } else {
+        // No invoice number: refuse an identical GRN for the same supplier within 2 minutes (double tap)
+        const signature = validItems.map(i => `${i.productId}:${i.quantity}:${i.freeQuantity}:${i.costPrice}`).sort().join('|');
+        const recent = await tx.purchaseOrder.findMany({
+          where: { supplierId, supplierInvoiceNumber: null, createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } },
+          include: { items: true }
+        });
+        const twin = recent.find(po => po.items.map(i => `${i.productId}:${i.quantity}:${i.freeQuantity}:${i.costPrice}`).sort().join('|') === signature);
+        if (twin) {
+          throw new Error(`This looks like a repeat of ${twin.orderNumber}, saved a moment ago. Nothing was added. Add the supplier invoice number if it really is a second delivery.`);
+        }
+      }
+
+      const totalAmount = round2(subtotal);
+      const requestedPaid = paidAmount !== undefined && paidAmount !== null && paidAmount !== ''
+        ? parseFloat(paidAmount)
+        : (paymentStatus === 'PAID' ? totalAmount : 0);
+      const actualPaid = round2(Math.min(totalAmount, Math.max(0, Number(requestedPaid) || 0)));
+      // The status always matches the money: never "PAID" with nothing paid
+      const actualPaymentStatus = billPaymentState(totalAmount, actualPaid).status;
 
       // Auto-generate PO / GRN number
       const dateStr = businessDateStr();
@@ -6233,6 +5712,7 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
 
       let totalReturned = 0;
       let totalReturnedFree = 0;
+      const settledProductIds = new Set<string>();
 
       // Process each returned product
       for (const ret of returns || []) {
@@ -6298,6 +5778,7 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
         }
 
         // 3. Clear Lorry Floating Stock for settled products
+        settledProductIds.add(ret.productId);
         await tx.lorryStock.upsert({
           where: {
             lorryId_productId: {
@@ -6315,6 +5796,64 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
         });
       }
 
+      // Anything else still on the lorry (not on the day sheet, e.g. from a transfer) is unloaded
+      // too, so no stock is left stranded on a lorry after its day is closed
+      const extraNotes: string[] = [];
+      const leftovers = await tx.lorryStock.findMany({
+        where: { lorryId, NOT: { AND: [{ quantity: 0 }, { freeQuantity: 0 }] } },
+        include: { product: true }
+      });
+      for (const ls of leftovers) {
+        if (settledProductIds.has(ls.productId)) continue;
+        const qty = Math.max(0, ls.quantity);
+        const freeQty = Math.max(0, ls.freeQuantity || 0);
+        if (qty > 0 || freeQty > 0) {
+          await tx.product.update({
+            where: { id: ls.productId },
+            data: {
+              currentStock: qty > 0 ? { increment: qty } : undefined,
+              freeStock: freeQty > 0 ? { increment: freeQty } : undefined
+            }
+          });
+          for (const [amount, isFree] of [[qty, false], [freeQty, true]] as [number, boolean][]) {
+            if (amount <= 0) continue;
+            await tx.stockMovement.create({
+              data: {
+                productId: ls.productId,
+                type: 'LORRY_RETURN',
+                quantity: amount,
+                isFreeIssue: isFree,
+                referenceId: loading.loadingNumber,
+                notes: `Left on Lorry ${lorry.vehicleNumber} (not on the day sheet), unloaded at settlement`
+              }
+            });
+          }
+          extraNotes.push(`${qty + freeQty} x ${ls.product.name}`);
+        }
+        await tx.lorryStock.update({ where: { id: ls.id }, data: { quantity: 0, freeQuantity: 0 } });
+      }
+
+      // Day-end cash: the expected figure is kept, and any shortage is written on the sheet and
+      // shown to the admin, instead of being overwritten by what was handed over
+      const routeExpenses = await tx.expense.aggregate({ where: { loadingId }, _sum: { amount: true } });
+      const sheetNow = await tx.lorryLoading.findUniqueOrThrow({ where: { id: loadingId } });
+      const expectedCash = round2(Math.max(0, (sheetNow.cashCollected || 0) - (routeExpenses._sum.amount || 0)));
+      const handedOver = cashHandover !== undefined && cashHandover !== null && cashHandover !== ''
+        ? round2(parseFloat(cashHandover) || 0)
+        : null;
+      const sheetNotes: string[] = [notes?.trim() || loading.notes || ''];
+      if (handedOver !== null) {
+        const diff = round2(handedOver - expectedCash);
+        if (diff < -0.009) {
+          sheetNotes.push(`${CASH_SHORT_TAG} Rs. ${(-diff).toFixed(2)} (expected Rs. ${expectedCash.toFixed(2)}, handed over Rs. ${handedOver.toFixed(2)})]`);
+        } else {
+          sheetNotes.push(`[Day-end cash: expected Rs. ${expectedCash.toFixed(2)}, handed over Rs. ${handedOver.toFixed(2)}${diff > 0.009 ? `, over by Rs. ${diff.toFixed(2)}` : ''}]`);
+        }
+      }
+      if (extraNotes.length > 0) {
+        sheetNotes.push(`[Unloaded at settlement (not on the day sheet): ${extraNotes.join(', ')}]`);
+      }
+
       // Mark Loading Sheet as SETTLED
       const settledLoading = await tx.lorryLoading.update({
         where: { id: loadingId },
@@ -6322,8 +5861,7 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
           status: 'SETTLED',
           settledAt: new Date(),
           totalReturnedItems: totalReturned + totalReturnedFree,
-          cashCollected: cashHandover !== undefined ? parseFloat(cashHandover) : loading.cashCollected,
-          notes: notes?.trim() || loading.notes
+          notes: sheetNotes.filter(Boolean).join(' | ') || null
         },
         include: {
           lorry: { include: { route: true } },
@@ -6407,8 +5945,23 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Cannot transfer items to the same lorry.' });
   }
 
-  const forwardItems = Array.isArray(items) ? items.filter((i: any) => (parseInt(i.quantity, 10) || 0) > 0 || (parseInt(i.freeQuantity, 10) || 0) > 0) : [];
-  const reverseItems = Array.isArray(exchangeItems) ? exchangeItems.filter((i: any) => (parseInt(i.quantity, 10) || 0) > 0 || (parseInt(i.freeQuantity, 10) || 0) > 0) : [];
+  const allLines = [...(Array.isArray(items) ? items : []), ...(Array.isArray(exchangeItems) ? exchangeItems : [])];
+  if (allLines.some((i: any) => !i?.productId || (parseInt(i.quantity, 10) || 0) < 0 || (parseInt(i.freeQuantity, 10) || 0) < 0)) {
+    return res.status(400).json({ error: 'Every line needs a product, and quantities cannot be below zero.' });
+  }
+  // One line per product, so the same product listed twice cannot take more than the lorry has
+  const mergeLines = (list: any): any[] => {
+    const byProduct = new Map<string, { productId: string; quantity: number; freeQuantity: number }>();
+    for (const i of Array.isArray(list) ? list : []) {
+      const cur = byProduct.get(i.productId) || { productId: i.productId, quantity: 0, freeQuantity: 0 };
+      cur.quantity += wholeQty(i.quantity);
+      cur.freeQuantity += wholeQty(i.freeQuantity);
+      byProduct.set(i.productId, cur);
+    }
+    return Array.from(byProduct.values()).filter(l => l.quantity > 0 || l.freeQuantity > 0);
+  };
+  const forwardItems = mergeLines(items);
+  const reverseItems = mergeLines(exchangeItems);
 
   if (forwardItems.length === 0 && reverseItems.length === 0) {
     return res.status(400).json({ error: 'At least one item must be selected for transfer or exchange.' });
@@ -6478,7 +6031,7 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
       });
 
       // Find active daily loadings
-      const [fromLoading, toLoading] = await Promise.all([
+      const [fromOpenSheet, toOpenSheet] = await Promise.all([
         tx.lorryLoading.findFirst({
           where: { lorryId: fromLorryId, status: { in: ['LOADED', 'IN_TRANSIT'] } },
           orderBy: { createdAt: 'desc' }
@@ -6488,6 +6041,19 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
           orderBy: { createdAt: 'desc' }
         })
       ]);
+      // A lorry receiving stock without an open day sheet gets one, so the stock is counted
+      // and settled at day end instead of sitting on the lorry unnoticed
+      const openSheetFor = async (lorry: any) => tx.lorryLoading.create({
+        data: {
+          loadingNumber: await nextSequenceNumber(tx, 'lorryLoading', 'loadingNumber', `LOAD-${businessDateStr()}-`, 3),
+          lorryId: lorry.id,
+          routeId: lorry.routeId,
+          status: 'LOADED',
+          notes: `Opened by stock transfer ${transferNumber}`
+        }
+      });
+      const toLoading = toOpenSheet || (forwardItems.length > 0 ? await openSheetFor(toLorry) : null);
+      const fromLoading = fromOpenSheet || (reverseItems.length > 0 ? await openSheetFor(fromLorry) : null);
 
       // 3. Apply Forward Transfers (fromLorry -> toLorry)
       for (const item of forwardItems) {
@@ -6581,6 +6147,8 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
         }
 
         if (fromLoading) {
+          // Not clamped at 0: stock leaving may include customer returns collected on the trip,
+          // which settlement adds back in
           const existing = await tx.lorryLoadingItem.findFirst({
             where: { loadingId: fromLoading.id, productId: item.productId }
           });
@@ -6588,9 +6156,13 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
             await tx.lorryLoadingItem.update({
               where: { id: existing.id },
               data: {
-                loadedQty: { decrement: Math.min(existing.loadedQty, qty) },
-                loadedFreeQty: { decrement: Math.min(existing.loadedFreeQty, freeQty) }
+                loadedQty: existing.loadedQty - qty,
+                loadedFreeQty: Math.max(0, (existing.loadedFreeQty || 0) - freeQty)
               }
+            });
+          } else {
+            await tx.lorryLoadingItem.create({
+              data: { loadingId: fromLoading.id, productId: item.productId, loadedQty: -qty, loadedFreeQty: 0, soldQty: 0, freeQty: 0, returnedQty: 0, returnedFreeQty: 0, discrepancyQty: 0 }
             });
           }
         }
@@ -6688,6 +6260,8 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
         }
 
         if (toLoading) {
+          // Not clamped at 0: stock leaving may include customer returns collected on the trip,
+          // which settlement adds back in
           const existing = await tx.lorryLoadingItem.findFirst({
             where: { loadingId: toLoading.id, productId: item.productId }
           });
@@ -6695,9 +6269,13 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
             await tx.lorryLoadingItem.update({
               where: { id: existing.id },
               data: {
-                loadedQty: { decrement: Math.min(existing.loadedQty, qty) },
-                loadedFreeQty: { decrement: Math.min(existing.loadedFreeQty, freeQty) }
+                loadedQty: existing.loadedQty - qty,
+                loadedFreeQty: Math.max(0, (existing.loadedFreeQty || 0) - freeQty)
               }
+            });
+          } else {
+            await tx.lorryLoadingItem.create({
+              data: { loadingId: toLoading.id, productId: item.productId, loadedQty: -qty, loadedFreeQty: 0, soldQty: 0, freeQty: 0, returnedQty: 0, returnedFreeQty: 0, discrepancyQty: 0 }
             });
           }
         }
@@ -7171,7 +6749,17 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
         });
       }
     }
-    const storedReference = [reference?.trim(), cleanClientRef].filter(Boolean).join(' | ') || null;
+    // Cash collected by a lorry is handed over at that lorry's day-end settlement, so it is added
+    // to the open day sheet's expected cash. The tag lets a void take it off again.
+    const isCash = (paymentMethod || 'CASH') === 'CASH';
+    const dayCashSheet = isCash && lorryId
+      ? await prisma.lorryLoading.findFirst({
+          where: { lorryId, status: { in: ['LOADED', 'IN_TRANSIT'] } },
+          orderBy: { createdAt: 'desc' }
+        })
+      : null;
+    const dayCashTag = dayCashSheet ? `${DAY_CASH_TAG}${dayCashSheet.id}` : null;
+    const storedReference = [reference?.trim(), cleanClientRef, dayCashTag].filter(Boolean).join(' | ') || null;
 
     // Generate unique receipt number: RCPT-YYYYMMDD-XXXX
     const dateStr = businessDateStr();
@@ -7296,6 +6884,13 @@ app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
         include: { route: true }
       });
 
+      if (dayCashSheet) {
+        await tx.lorryLoading.update({
+          where: { id: dayCashSheet.id },
+          data: { cashCollected: { increment: payAmount } }
+        });
+      }
+
       return { payment, allocations: allocationRecords, customer: updatedCustomer };
     });
 
@@ -7380,6 +6975,18 @@ app.delete('/api/customer-payments/:id', async (req: Request, res: Response) => 
             outstandingBalance: { increment: payment.amount }
           }
         });
+      }
+
+      // Take the cash off the lorry's day-end figure again, if that day is still open
+      const sheetMatch = (payment.reference || '').match(new RegExp(`${DAY_CASH_TAG}([\\w-]+)`));
+      if (sheetMatch) {
+        const sheet = await tx.lorryLoading.findUnique({ where: { id: sheetMatch[1] } });
+        if (sheet && ['LOADED', 'IN_TRANSIT'].includes(sheet.status)) {
+          await tx.lorryLoading.update({
+            where: { id: sheet.id },
+            data: { cashCollected: round2(Math.max(0, (sheet.cashCollected || 0) - payment.amount)) }
+          });
+        }
       }
 
       await tx.customerPayment.delete({
@@ -7515,7 +7122,7 @@ app.get('/api/cheques/stats', async (_req: Request, res: Response) => {
 });
 
 // Update Cheque status (PENDING, DEPOSITED, CLEARED, BOUNCED)
-app.put('/api/cheques/:id/status', async (req: Request, res: Response) => {
+app.put('/api/cheques/:id/status', oneAtATime(req => `cheque:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { status, depositBank, depositDate, clearedDate, bounceReason, notes } = req.body;
@@ -7534,7 +7141,16 @@ app.put('/api/cheques/:id/status', async (req: Request, res: Response) => {
       }
     });
 
+    if (payment.paymentMethod !== 'CHEQUE') {
+      return res.status(400).json({ error: 'This receipt is not a cheque.' });
+    }
     const previousStatus = (payment as any).chequeStatus || 'PENDING';
+    if (previousStatus === status && status !== 'DEPOSITED') {
+      return res.json(await prisma.customerPayment.findUnique({
+        where: { id },
+        include: { customer: true, lorry: true, allocations: { include: { order: true } } }
+      }));
+    }
 
     await prisma.$transaction(async (tx) => {
       const updateData: any = {
@@ -7715,6 +7331,48 @@ app.get('/api/orders', async (req: Request, res: Response) => {
 // Get single order
 // Offline bills that were saved despite a problem (credit stop, not enough stock showing),
 // because the goods had already been handed over. An admin checks each one.
+// Settled day sheets where less cash was handed over than expected
+app.get('/api/day-sheets/cash-shortages', async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can see cash shortages.' });
+  }
+  try {
+    const sheets = await prisma.lorryLoading.findMany({
+      where: { notes: { contains: CASH_SHORT_TAG } },
+      include: { lorry: true },
+      orderBy: { date: 'desc' }
+    });
+    res.json(sheets.map(sh => {
+      const text = sh.notes || '';
+      const start = text.indexOf(CASH_SHORT_TAG);
+      const end = text.indexOf(']', start);
+      return { ...sh, shortageText: text.slice(start + CASH_SHORT_TAG.length, end > start ? end : undefined).trim() };
+    }));
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/day-sheets/:id/mark-cash-checked', async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can do this.' });
+  }
+  try {
+    const sheet = await prisma.lorryLoading.findUniqueOrThrow({ where: { id: req.params.id } });
+    if (!(sheet.notes || '').includes(CASH_SHORT_TAG)) return res.json(sheet);
+    const reviewer = (await prisma.user.findUnique({ where: { id: req.authUser.id } }))?.fullName || 'admin';
+    const updated = await prisma.lorryLoading.update({
+      where: { id: sheet.id },
+      data: {
+        notes: (sheet.notes || '').replace(CASH_SHORT_TAG, `[Cash short, checked by ${reviewer} on ${new Date().toISOString().slice(0, 10)}:`)
+      }
+    });
+    res.json(updated);
+  } catch (error: any) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
 app.get('/api/orders/needs-review', async (req: Request, res: Response) => {
   if (req.authUser?.role !== 'ADMIN') {
     return res.status(403).json({ error: 'Only an administrator can review flagged bills.' });
@@ -11118,7 +10776,7 @@ app.post('/api/manufacturing/production-runs', async (req: Request, res: Respons
 });
 
 // 9. Complete an In-Progress Production Run
-app.post('/api/manufacturing/production-runs/:id/complete', async (req: Request, res: Response) => {
+app.post('/api/manufacturing/production-runs/:id/complete', oneAtATime(req => `production:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { actualQuantity, notes } = req.body;
@@ -11131,14 +10789,22 @@ app.post('/api/manufacturing/production-runs/:id/complete', async (req: Request,
       }
     });
 
-    if (run.status === 'COMPLETED') {
-      return res.status(400).json({ error: 'Production run is already marked as completed.' });
+    if (run.status !== 'IN_PROGRESS') {
+      return res.status(400).json({
+        error: run.status === 'CANCELLED'
+          ? 'This production run was cancelled, so it cannot be completed.'
+          : 'Production run is already marked as completed.'
+      });
     }
 
     const outputQty = actualQuantity !== undefined ? parseInt(actualQuantity, 10) : run.targetQuantity;
     const completedAt = new Date();
 
     const updatedRun = await prisma.$transaction(async (tx) => {
+      // Claim the run first, so it can only ever be completed once
+      const claimed = await tx.productionRun.updateMany({ where: { id, status: 'IN_PROGRESS' }, data: { status: 'COMPLETED' } });
+      if (claimed.count === 0) throw new Error('Production run is already marked as completed.');
+
       // 1. Deduct raw materials
       for (const item of run.items) {
         await tx.product.update({
@@ -11200,7 +10866,7 @@ app.post('/api/manufacturing/production-runs/:id/complete', async (req: Request,
 });
 
 // 10. Cancel a Production Run
-app.post('/api/manufacturing/production-runs/:id/cancel', async (req: Request, res: Response) => {
+app.post('/api/manufacturing/production-runs/:id/cancel', oneAtATime(req => `production:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const run = await prisma.productionRun.findUniqueOrThrow({ where: { id } });
@@ -11941,14 +11607,18 @@ app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Respons
     // 3. Sales Rep Commission Cross-Wiring
     let salesCommission = 0;
     let monthlySalesTotal = 0;
-    if (employee.commissionRate > 0 && (employee.lorryId || employee.userId)) {
+    // Commission is on the sales of this person's lorry only. With no lorry linked (on the employee
+    // or their login) there is no commission, never the whole company's sales.
+    let commissionLorryId: string | null = employee.lorryId || null;
+    if (!commissionLorryId && employee.userId) {
+      commissionLorryId = (await prisma.user.findUnique({ where: { id: employee.userId } }))?.lorryId || null;
+    }
+    if (employee.commissionRate > 0 && commissionLorryId) {
       const orderWhere: any = {
         status: { not: 'CANCELLED' },
-        createdAt: { gte: startOfMonth, lte: endOfMonth }
+        createdAt: { gte: startOfMonth, lte: endOfMonth },
+        lorryId: commissionLorryId
       };
-      if (employee.lorryId) {
-        orderWhere.lorryId = employee.lorryId;
-      }
 
       const deliveredOrders = await prisma.order.findMany({
         where: orderWhere,
@@ -11969,7 +11639,7 @@ app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Respons
         date: { lte: endOfMonth }
       }
     });
-    const advancesDeducted = pendingAdvances.reduce((acc: number, adv: any) => acc + adv.amount, 0);
+    const advancesTotal = round2(pendingAdvances.reduce((acc: number, adv: any) => acc + adv.amount, 0));
 
     // 5. Unpaid Absence Deduction (No-Pay)
     const standardWorkingDays = 26;
@@ -11990,6 +11660,9 @@ app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Respons
     const employerEpf = employee.employmentType === 'FULL_TIME' ? Math.round(basicSalary * 0.12) : 0;
     const employerEtf = employee.employmentType === 'FULL_TIME' ? Math.round(basicSalary * 0.03) : 0;
 
+    // An advance bigger than what is left of the pay is not written off: the rest moves to next month
+    const advancesDeducted = round2(Math.min(advancesTotal, Math.max(0, grossEarnings - epfDeduction - absentDeduction)));
+    const advanceCarriedForward = round2(advancesTotal - advancesDeducted);
     const totalDeductions = advancesDeducted + epfDeduction + absentDeduction;
     const netPayable = Math.max(0, grossEarnings - totalDeductions);
 
@@ -12008,6 +11681,8 @@ app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Respons
       salesCommission,
       grossEarnings,
       advancesDeducted,
+      advancesTotal,
+      advanceCarriedForward,
       pendingAdvances,
       absentDeduction,
       dailyBasicRate,
@@ -12023,7 +11698,7 @@ app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Respons
   }
 });
 
-app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
+app.post('/api/hr/payroll/generate', oneAtATime(req => `payroll:${req.body?.employeeId}`), async (req: Request, res: Response) => {
   try {
     const {
       employeeId,
@@ -12080,7 +11755,7 @@ app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
         date: { lte: endOfMonth }
       }
     });
-    const advancesDeducted = pendingAdvances.reduce((acc: number, a: any) => acc + a.amount, 0);
+    const advancesTotal = round2(pendingAdvances.reduce((acc: number, a: any) => acc + a.amount, 0));
 
     const epfDeduction = employee.employmentType === 'FULL_TIME' ? Math.round(bSalary * 0.08) : 0;
     const employerEpf = employee.employmentType === 'FULL_TIME' ? Math.round(bSalary * 0.12) : 0;
@@ -12098,6 +11773,9 @@ app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
       : (employee.employmentType === 'FULL_TIME' ? Math.round(totalUnpaidAbsences * dailyBasicRate) : 0);
 
     const totalOtherDeductions = otherDed + absentDed;
+    // An advance bigger than what is left of the pay is not written off: the rest moves to next month
+    const advancesDeducted = round2(Math.min(advancesTotal, Math.max(0, grossEarnings - epfDeduction - totalOtherDeductions)));
+    const advanceCarriedForward = round2(advancesTotal - advancesDeducted);
     const totalDeductions = advancesDeducted + epfDeduction + totalOtherDeductions;
     const netPayable = Math.max(0, grossEarnings - totalDeductions);
 
@@ -12153,6 +11831,22 @@ app.post('/api/hr/payroll/generate', async (req: Request, res: Response) => {
           data: {
             status: 'DEDUCTED',
             payrollId: payroll.id
+          }
+        });
+      }
+      // What could not be taken from this pay is still owed: deduct it from next month's pay.
+      // No cash moves, so no expense is created for it.
+      if (advanceCarriedForward > 0) {
+        await tx.salaryAdvance.create({
+          data: {
+            advanceNumber: await nextSequenceNumber(tx, 'salaryAdvance', 'advanceNumber', `ADV-${businessDateStr()}-`, 4),
+            employeeId,
+            amount: advanceCarriedForward,
+            date: new Date(parsedYear, parsedMonth, 1),
+            reason: `Advance balance carried from payslip ${payslipNumber}`,
+            paymentMethod: 'CARRIED_FORWARD',
+            status: 'PENDING',
+            notes: `Advances of Rs. ${advancesTotal.toFixed(2)} were more than the pay could cover; Rs. ${advancesDeducted.toFixed(2)} deducted on ${payslipNumber}.`
           }
         });
       }
@@ -12267,8 +11961,18 @@ app.delete('/api/hr/payroll/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const payroll = await prisma.payroll.findUniqueOrThrow({ where: { id } });
+    const carried = await prisma.salaryAdvance.findMany({
+      where: { paymentMethod: 'CARRIED_FORWARD', reason: { contains: payroll.payslipNumber } }
+    });
+    if (carried.some(c => c.status === 'DEDUCTED')) {
+      return res.status(400).json({ error: `The advance balance carried from ${payroll.payslipNumber} was already deducted on a later payslip. Delete that payslip first.` });
+    }
 
     await prisma.$transaction(async (tx) => {
+      // The carried-forward balance came from this payslip; the original advances become pending again
+      if (carried.length > 0) {
+        await tx.salaryAdvance.deleteMany({ where: { id: { in: carried.map(c => c.id) } } });
+      }
       // Revert attached salary advances back to PENDING so they can be re-deducted
       await tx.salaryAdvance.updateMany({
         where: { payrollId: id },
@@ -12351,11 +12055,11 @@ app.get('/api/settings', (req: Request, res: Response) => {
   res.json(settings);
 });
 
-app.put('/api/settings', (req: Request, res: Response) => {
+app.put('/api/settings', async (req: Request, res: Response) => {
   try {
     const current = getSettings();
     const updated = { ...current, ...req.body };
-    saveSettings(updated);
+    await saveSettings(updated);
     res.json(updated);
   } catch (error: any) {
     res.status(400).json({ error: error.message });
@@ -12448,50 +12152,55 @@ app.post('/api/bank/transactions', async (req: Request, res: Response) => {
     if (!accountId || !type || !amount || !description) {
       return res.status(400).json({ error: 'Account, type, amount, and description are required.' });
     }
-    const amt = Math.abs(Number(amount));
+    const amt = round2(Math.abs(Number(amount)));
     if (isNaN(amt) || amt <= 0) return res.status(400).json({ error: 'Amount must be a positive number.' });
-
-    const account = await prisma.bankAccount.findUnique({ where: { id: accountId } });
-    if (!account) return res.status(404).json({ error: 'Bank account not found.' });
+    if (type === 'TRANSFER_OUT' && transferToAccountId && transferToAccountId === accountId) {
+      return res.status(400).json({ error: 'Choose a different account to transfer to.' });
+    }
 
     const isCredit = ['DEPOSIT', 'TRANSFER_IN'].includes(type);
-    const newBalance = account.balance + (isCredit ? amt : -amt);
+    const when = transactedAt ? new Date(transactedAt) : new Date();
 
-    const [txn] = await prisma.$transaction([
-      prisma.bankTransaction.create({
+    // Both sides of a transfer are saved together, or neither is
+    const txn = await prisma.$transaction(async (tx) => {
+      const account = await tx.bankAccount.findUnique({ where: { id: accountId } });
+      if (!account) throw new Error('Bank account not found.');
+      const updatedAccount = await tx.bankAccount.update({
+        where: { id: accountId },
+        data: { balance: { increment: isCredit ? amt : -amt } }
+      });
+      const created = await tx.bankTransaction.create({
         data: {
-          accountId, type, amount: amt, balanceAfter: newBalance,
+          accountId, type, amount: amt, balanceAfter: updatedAccount.balance,
           category: category || 'OTHER', description,
           reference: reference || null,
-          transactedAt: transactedAt ? new Date(transactedAt) : new Date(),
+          transactedAt: when,
           transferToAccountId: transferToAccountId || null,
           relatedOrderId: relatedOrderId || null,
           relatedSupplierId: relatedSupplierId || null,
           relatedEmployeeId: relatedEmployeeId || null,
         }
-      }),
-      prisma.bankAccount.update({ where: { id: accountId }, data: { balance: newBalance } })
-    ]);
+      });
 
-    // If transfer, create mirror entry in destination account
-    if (type === 'TRANSFER_OUT' && transferToAccountId) {
-      const toAccount = await prisma.bankAccount.findUnique({ where: { id: transferToAccountId } });
-      if (toAccount) {
-        const toNewBalance = toAccount.balance + amt;
-        await prisma.$transaction([
-          prisma.bankTransaction.create({
-            data: {
-              accountId: transferToAccountId, type: 'TRANSFER_IN', amount: amt, balanceAfter: toNewBalance,
-              category: 'TRANSFER', description: `Transfer from ${account.name}`,
-              reference: reference || null,
-              transactedAt: transactedAt ? new Date(transactedAt) : new Date(),
-              transferToAccountId: accountId,
-            }
-          }),
-          prisma.bankAccount.update({ where: { id: transferToAccountId }, data: { balance: toNewBalance } })
-        ]);
+      if (type === 'TRANSFER_OUT' && transferToAccountId) {
+        const toAccount = await tx.bankAccount.findUnique({ where: { id: transferToAccountId } });
+        if (!toAccount) throw new Error('The account to transfer to was not found.');
+        const updatedTo = await tx.bankAccount.update({
+          where: { id: transferToAccountId },
+          data: { balance: { increment: amt } }
+        });
+        await tx.bankTransaction.create({
+          data: {
+            accountId: transferToAccountId, type: 'TRANSFER_IN', amount: amt, balanceAfter: updatedTo.balance,
+            category: 'TRANSFER', description: `Transfer from ${account.name}`,
+            reference: reference || null,
+            transactedAt: when,
+            transferToAccountId: accountId,
+          }
+        });
       }
-    }
+      return created;
+    });
 
     res.json(txn);
   } catch (error: any) {
@@ -12504,15 +12213,34 @@ app.delete('/api/bank/transactions/:id', async (req: Request, res: Response) => 
     const txn = await prisma.bankTransaction.findUnique({ where: { id: req.params.id } });
     if (!txn) return res.status(404).json({ error: 'Transaction not found.' });
 
-    // Reverse the balance effect
-    const isCredit = ['DEPOSIT', 'TRANSFER_IN'].includes(txn.type);
-    await prisma.$transaction([
-      prisma.bankTransaction.delete({ where: { id: req.params.id } }),
-      prisma.bankAccount.update({
-        where: { id: txn.accountId },
-        data: { balance: { increment: isCredit ? -txn.amount : txn.amount } }
-      })
-    ]);
+    await prisma.$transaction(async (tx) => {
+      const undo = async (t: any) => {
+        const credit = ['DEPOSIT', 'TRANSFER_IN'].includes(t.type);
+        await tx.bankTransaction.delete({ where: { id: t.id } });
+        await tx.bankAccount.update({
+          where: { id: t.accountId },
+          data: { balance: { increment: credit ? -t.amount : t.amount } }
+        });
+      };
+      await undo(txn);
+
+      // A transfer has a matching entry in the other account; remove that too
+      if ((txn.type === 'TRANSFER_OUT' || txn.type === 'TRANSFER_IN') && txn.transferToAccountId) {
+        const twin = await tx.bankTransaction.findFirst({
+          where: {
+            accountId: txn.transferToAccountId,
+            transferToAccountId: txn.accountId,
+            type: txn.type === 'TRANSFER_OUT' ? 'TRANSFER_IN' : 'TRANSFER_OUT',
+            amount: txn.amount,
+            transactedAt: {
+              gte: new Date(txn.transactedAt.getTime() - 5000),
+              lte: new Date(txn.transactedAt.getTime() + 5000)
+            }
+          }
+        });
+        if (twin) await undo(twin);
+      }
+    });
     res.json({ success: true });
   } catch (error: any) {
     res.status(400).json({ error: error.message });
@@ -12734,8 +12462,11 @@ app.use('/api', (req: Request, res: Response) => {
   res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
 });
 
-app.listen(Number(PORT), HOST, async () => {
-  console.log(`[Express Backend] Distributor Server active on http://${HOST}:${PORT}`);
-  await seedIfEmpty();
-  await syncFleetAndRepsToEmployees();
+// Settings are read from the database before the first request is answered
+loadSettingsFromDatabase().finally(() => {
+  app.listen(Number(PORT), HOST, async () => {
+    console.log(`[Express Backend] Distributor Server active on http://${HOST}:${PORT}`);
+    await seedIfEmpty();
+    await syncFleetAndRepsToEmployees();
+  });
 });

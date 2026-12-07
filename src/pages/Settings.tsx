@@ -263,7 +263,7 @@ export const Settings: React.FC = () => {
       const data = await BackupService.exportData();
       const counts = data.counts || {};
       setBackupSuccess(
-        `Backup downloaded! Snapshot contains: ${counts.orders || 0} orders, ${counts.products || 0} products, ${counts.customers || 0} customers.`
+        `Backup downloaded! Snapshot contains: ${counts.Order ?? counts.orders ?? 0} bills, ${counts.Product ?? counts.products ?? 0} products, ${counts.Customer ?? counts.customers ?? 0} customers. Keep the file somewhere safe (e.g. Google Drive).`
       );
       setTimeout(() => setBackupSuccess(null), 8000);
     } catch (err: any) {
@@ -286,7 +286,7 @@ export const Settings: React.FC = () => {
       const res = await BackupService.importData(json);
       const counts = res.importedCounts || {};
       setBackupSuccess(
-        `Cloud backup restored into local database! Ingested ${counts.orders || 0} orders, ${counts.products || 0} products, ${counts.customers || 0} customers, ${counts.lorries || 0} lorries.`
+        `Backup restored! ${counts.Order || 0} bills, ${counts.Product || 0} products, ${counts.Customer || 0} customers and ${counts.Lorry || 0} lorries are back, with all their details.`
       );
       setTimeout(() => setBackupSuccess(null), 8000);
       await loadData();

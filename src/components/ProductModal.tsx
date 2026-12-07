@@ -147,7 +147,8 @@ export const ProductModal: React.FC<ProductModalProps> = ({
         unitPrice: formData.isRawMaterial ? 0 : parseFloat(formData.unitPrice || '0'),
         costPrice: parseFloat(formData.costPrice || '0'),
         currentStock: parseInt(formData.currentStock || '0', 10),
-        freeStock: parseInt(formData.freeStock || '0', 10),
+        // Only when adding a product; after that, free stock changes go through stock adjust
+        freeStock: product ? undefined : parseInt(formData.freeStock || '0', 10),
         minStockAlert: parseInt(formData.minStockAlert || '10', 10),
         freeRatioBuy: formData.isRawMaterial ? 0 : (parseInt(formData.freeRatioBuy, 10) || 0),
         freeRatioGet: formData.isRawMaterial ? 0 : (parseInt(formData.freeRatioGet, 10) || 0),

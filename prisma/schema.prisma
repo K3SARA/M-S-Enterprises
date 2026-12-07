@@ -812,3 +812,27 @@ model LorryStockTransferItem {
   freeQuantity  Int                @default(0)
 }
 
+
+// App settings (company details, admin PIN, selling limits) kept in the database, so they
+// survive restarts on hosts whose files are wiped (e.g. Render's free plan).
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// Money paid to a supplier. Paid against unpaid GRNs, oldest first; allocations (JSON list of
+// { purchaseOrderId, amount }) let a payment be undone exactly.
+model SupplierPayment {
+  id            String   @id @default(uuid())
+  paymentNumber String   @unique // e.g. "SPAY-20261207-0001"
+  supplierId    String
+  amount        Float
+  paymentMethod String   @default("BANK_TRANSFER") // CASH, BANK_TRANSFER, CHEQUE
+  notes         String?
+  allocations   String?
+  paidBy        String?
+  createdAt     DateTime @default(now())
+
+  @@index([supplierId])
+}

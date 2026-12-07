@@ -175,6 +175,10 @@ export const RouteService = {
 };
 
 export const LorryService = {
+  getCashShortages: () =>
+    api.get<any[]>('/day-sheets/cash-shortages').then(r => r.data),
+  markCashChecked: (loadingId: string) =>
+    api.post(`/day-sheets/${loadingId}/mark-cash-checked`).then(r => r.data),
   getAll: () =>
     api.get<Lorry[]>('/lorries').then(r => r.data),
   getById: (id: string) =>
@@ -395,6 +399,10 @@ export const SettingsService = {
 };
 
 export const SupplierService = {
+  getPayments: (id: string) =>
+    api.get<any[]>(`/suppliers/${id}/payments`).then(r => r.data),
+  undoPayment: (paymentId: string) =>
+    api.delete<{ message: string }>(`/supplier-payments/${paymentId}`).then(r => r.data),
   getAll: (search?: string) =>
     api.get<Supplier[]>('/suppliers', { params: { search } }).then(r => r.data),
   getById: (id: string) =>
@@ -530,7 +538,7 @@ export const AuthService = {
 
 export const BackupService = {
   exportData: () =>
-    api.get('/backup/export').then(response => {
+    api.get('/backup/export', { timeout: 5 * 60 * 1000 }).then(response => {
       const blob = new Blob([JSON.stringify(response.data, null, 2)], { type: 'application/json' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -544,7 +552,7 @@ export const BackupService = {
       return response.data;
     }),
   importData: (payload: any) =>
-    api.post<{ success: boolean; message: string; importedCounts: Record<string, number> }>('/backup/import', payload).then(r => r.data),
+    api.post<{ success: boolean; message: string; importedCounts: Record<string, number> }>('/backup/import', payload, { timeout: 15 * 60 * 1000 }).then(r => r.data),
   wipeDatabase: (options?: { resetSettings?: boolean }) =>
     api.post<{ success: boolean; message: string }>('/database/wipe-all', options || {}).then(r => r.data)
 };

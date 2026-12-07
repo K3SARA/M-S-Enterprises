@@ -195,9 +195,11 @@ export const LorrySettlement: React.FC = () => {
         notes: notes.trim() || undefined
       };
 
-      await LorryService.settleLorry(selectedLorryId, payload);
+      const settled = await LorryService.settleLorry(selectedLorryId, payload);
+      const shortMatch = (settled?.notes || '').match(/\[CASH SHORT:([^\]]*)\]/);
       setSuccessMessage(
-        `Lorry ${selectedLorry?.vehicleNumber} day settlement completed! Unsold stock credited back to Central Warehouse.`
+        `Lorry ${selectedLorry?.vehicleNumber} day settlement completed! Unsold stock credited back to Central Warehouse.` +
+          (shortMatch ? ` Cash is short by${shortMatch[1]}. It is listed on the Dashboard to follow up.` : '')
       );
 
       // Refresh

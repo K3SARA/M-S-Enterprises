@@ -98,6 +98,8 @@ export const Suppliers: React.FC = () => {
   const [isGRNModalOpen, setIsGRNModalOpen] = useState<boolean>(false);
 
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState<boolean>(false);
+  const [supplierPayments, setSupplierPayments] = useState<any[]>([]);
+  const [undoingPaymentId, setUndoingPaymentId] = useState<string | null>(null);
   const [payingSupplier, setPayingSupplier] = useState<Supplier | null>(null);
   const [paymentAmount, setPaymentAmount] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<'BANK_TRANSFER' | 'CASH' | 'CHEQUE'>('BANK_TRANSFER');
@@ -369,6 +371,25 @@ export const Suppliers: React.FC = () => {
     setPaymentMethod('BANK_TRANSFER');
     setPaymentNotes('');
     setIsPaymentModalOpen(true);
+    setSupplierPayments([]);
+    SupplierService.getPayments(supplier.id).then(setSupplierPayments).catch(() => setSupplierPayments([]));
+  };
+
+  // Undo a payment recorded by mistake: the amount is owed to the supplier again
+  const handleUndoSupplierPayment = async (paymentId: string, label: string) => {
+    if (!payingSupplier) return;
+    if (!window.confirm(`Undo payment ${label}? The amount will be owed to ${payingSupplier.name} again.`)) return;
+    try {
+      setUndoingPaymentId(paymentId);
+      const res = await SupplierService.undoPayment(paymentId);
+      setSuccessMessage(res.message);
+      setIsPaymentModalOpen(false);
+      await loadData();
+    } catch (err: any) {
+      setErrorMessage(err.response?.data?.error || 'Could not undo the payment.');
+    } finally {
+      setUndoingPaymentId(null);
+    }
   };
 
   // Submit Supplier Payment
@@ -1373,6 +1394,36 @@ export const Suppliers: React.FC = () => {
                   {submitting ? 'Recording...' : 'Record Payment'}
                 </button>
               </div>
+
+              {supplierPayments.length > 0 && (
+                <div className="pt-3 border-t border-slate-100">
+                  <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Past Payments</p>
+                  <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
+                    {supplierPayments.map(p => (
+                      <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-800">
+                            {formatMoney(p.amount)} <span className="text-slate-400 font-normal">· {p.paymentMethod}</span>
+                          </div>
+                          <div className="text-slate-500 truncate">
+                            {p.paymentNumber} · {new Date(p.createdAt).toLocaleDateString()}
+                            {p.paidBy ? ` · ${p.paidBy}` : ''}
+                            {p.notes ? ` · ${p.notes}` : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleUndoSupplierPayment(p.id, p.paymentNumber)}
+                          disabled={undoingPaymentId === p.id}
+                          className="px-2.5 py-1 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 font-bold shrink-0 disabled:opacity-50"
+                        >
+                          {undoingPaymentId === p.id ? 'Undoing...' : 'Undo'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </form>
           </div>
         </div>
