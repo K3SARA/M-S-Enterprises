@@ -528,6 +528,44 @@ function businessDateStr(date: Date = new Date()): string {
     .replace(/-/g, '');
 }
 
+// First and last moment of a calendar month in Sri Lanka time (month is 1-12). Payroll, commission,
+// attendance and advances use this, so a bill made at 2 AM on the 1st belongs to the new month even
+// though the server's clock (UTC) still shows the previous day.
+function businessMonthRange(year: number, month: number): { start: Date; end: Date } {
+  const mStr = String(month).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    start: new Date(`${year}-${mStr}-01T00:00:00.000+05:30`),
+    end: new Date(`${year}-${mStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999+05:30`)
+  };
+}
+// The current (or given) year and month (1-12) in Sri Lanka time
+function businessYearMonth(date: Date = new Date()): { year: number; month: number } {
+  const d = businessDateStr(date);
+  return { year: parseInt(d.slice(0, 4), 10), month: parseInt(d.slice(4, 6), 10) };
+}
+// Sri Lanka calendar date as YYYY-MM-DD
+function lkDateDash(date: Date = new Date()): string {
+  const d = businessDateStr(date);
+  return `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
+}
+// Start / end of a day, and start of a month, in Sri Lanka time
+function lkDayStart(date: Date = new Date()): Date {
+  return new Date(`${lkDateDash(date)}T00:00:00.000+05:30`);
+}
+function lkDayEnd(date: Date = new Date()): Date {
+  return new Date(`${lkDateDash(date)}T23:59:59.999+05:30`);
+}
+function lkMonthStart(date: Date = new Date()): Date {
+  const { year, month } = businessYearMonth(date);
+  return businessMonthRange(year, month).start;
+}
+
+// The month after the given one
+function nextMonthOf(year: number, month: number): { year: number; month: number } {
+  return month === 12 ? { year: year + 1, month: 1 } : { year, month: month + 1 };
+}
+
 // Next document number for a prefix, e.g. ("ORD-20261203-", 4) -> "ORD-20261203-0007".
 // Uses the highest existing sequence (not a row count), so deleted or cancelled records
 // and records made on other devices can never cause a duplicate number.
@@ -668,6 +706,12 @@ async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
     release();
     if (keyedLocks.get(key) === tail) keyedLocks.delete(key);
   }
+}
+
+// True when this user is the only active administrator left
+async function isLastActiveAdmin(userId: string): Promise<boolean> {
+  const others = await prisma.user.count({ where: { role: 'ADMIN', status: 'ACTIVE', id: { not: userId } } });
+  return others === 0;
 }
 
 // Route middleware: requests with the same key run one after another (held until the response is sent)
@@ -1046,7 +1090,7 @@ app.get('/api/users', async (_req: Request, res: Response) => {
     });
 
     const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfMonth = lkMonthStart(now);
 
     // Compute month-to-date sales progress for sales reps
     const enhancedUsers = await Promise.all(
@@ -1150,6 +1194,14 @@ app.put('/api/users/:id', async (req: Request, res: Response) => {
     if (dailyTarget !== undefined) data.dailyTarget = Number(dailyTarget) || 0;
     if (targetNewClients !== undefined) data.targetNewClients = Number(targetNewClients) || 0;
 
+    // The last active admin cannot be demoted or switched off: nobody could log in to fix it
+    const target = await prisma.user.findUnique({ where: { id } });
+    const losesAdmin = target?.role === 'ADMIN' && target.status === 'ACTIVE' &&
+      ((data.role && data.role !== 'ADMIN') || (data.status && data.status !== 'ACTIVE'));
+    if (losesAdmin && await isLastActiveAdmin(id)) {
+      return res.status(400).json({ error: 'This is the only active administrator. Make another user an administrator first.' });
+    }
+
     const updated = await prisma.user.update({
       where: { id },
       data,
@@ -1178,6 +1230,9 @@ app.delete('/api/users/:id', async (req: Request, res: Response) => {
     const user = await prisma.user.findUnique({ where: { id } });
     if (!user) {
       return res.json({ success: true, message: 'User already removed or does not exist' });
+    }
+    if (user.role === 'ADMIN' && user.status === 'ACTIVE' && await isLastActiveAdmin(id)) {
+      return res.status(400).json({ error: 'This is the only active administrator and cannot be removed. Make another user an administrator first.' });
     }
 
     try {
@@ -1302,8 +1357,8 @@ app.get('/api/supplier-portal/dashboard', async (req: Request, res: Response) =>
 
     // 3. Sales statistics for supplier products
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfToday = lkDayStart(now);
+    const startOfMonth = lkMonthStart(now);
 
     let todaySales = 0;
     let monthSales = 0;
@@ -1603,8 +1658,8 @@ app.get('/api/reps/my-targets', async (req: Request, res: Response) => {
     const effectiveLorryId = (lorryId as string) || targetUser?.lorryId || null;
 
     const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const startOfDay = lkDayStart(now);
+    const startOfMonth = lkMonthStart(now);
 
     const orderWhereToday: any = {
       status: { not: 'CANCELLED' },
@@ -2094,12 +2149,11 @@ app.get('/api/rep/salary-slip/current', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
     }
 
-    const now = new Date();
-    const month = qMonth ? parseInt(qMonth as string, 10) : (now.getMonth() + 1);
-    const year = qYear ? parseInt(qYear as string, 10) : now.getFullYear();
+    const nowLk = businessYearMonth();
+    const month = qMonth ? parseInt(qMonth as string, 10) : nowLk.month;
+    const year = qYear ? parseInt(qYear as string, 10) : nowLk.year;
 
-    const startOfMonth = new Date(year, month - 1, 1, 0, 0, 0, 0);
-    const endOfMonth = new Date(year, month, 0, 23, 59, 59, 999);
+    const { start: startOfMonth, end: endOfMonth } = businessMonthRange(year, month);
 
     // 1. Attendance aggregation
     const attendances = await prisma.attendance.findMany({
@@ -2840,9 +2894,10 @@ app.post('/api/products/bulk-import', async (req: Request, res: Response) => {
               currentStock: newCurrentStock,
               freeStock: newFreeStock,
               minStockAlert: item.minStockAlert !== undefined ? minStockAlert : existing.minStockAlert,
-              freeRatioBuy,
-              freeRatioGet,
-              isRawMaterial
+              // Columns missing from the file keep their current values (promotions are not wiped)
+              freeRatioBuy: item.freeRatioBuy !== undefined && item.freeRatioBuy !== '' ? freeRatioBuy : existing.freeRatioBuy,
+              freeRatioGet: item.freeRatioGet !== undefined && item.freeRatioGet !== '' ? freeRatioGet : existing.freeRatioGet,
+              isRawMaterial: item.isRawMaterial !== undefined && item.isRawMaterial !== '' ? isRawMaterial : existing.isRawMaterial
             }
           });
 
@@ -3577,8 +3632,7 @@ app.get('/api/routes/:id/optimized', async (req: Request, res: Response) => {
       }
     }
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStart = lkDayStart();
 
     const customerIds = route.customers.map(c => c.id);
 
@@ -3807,8 +3861,7 @@ app.post('/api/routes/geofence-checkin', async (req: Request, res: Response) => 
     }
 
     const now = new Date();
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStart = lkDayStart();
 
     let distanceMeters: number | null = null;
     let isWithinGeofence = false;
@@ -3912,8 +3965,7 @@ app.get('/api/lorries/:id/route-status', async (req: Request, res: Response) => 
       });
     }
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStart = lkDayStart();
 
     const customers = await prisma.customer.findMany({
       where: { routeId: lorry.routeId },
@@ -4184,8 +4236,7 @@ app.post('/api/lorries/:id/location', async (req: Request, res: Response) => {
           select: { id: true, name: true, latitude: true, longitude: true }
         });
 
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
+        const startOfToday = lkDayStart();
 
         for (const customer of routeCustomers) {
           if (customer.latitude != null && customer.longitude != null) {
@@ -4290,7 +4341,7 @@ app.get('/api/map/fleet', async (req: Request, res: Response) => {
   try {
     const { routeId } = req.query;
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfToday = lkDayStart(now);
 
     // 1. Fetch lorries
     const lorryWhere: any = { status: 'ACTIVE' };
@@ -4876,6 +4927,22 @@ function parseBottleExchange(bottleExchange: any) {
   };
 }
 
+// The bottle charge rate comes from the products. Staff who are not admins cannot charge less
+// per damaged or missing bottle than the product's own rate.
+async function bottleExchangeFor(client: any, req: Request) {
+  const ex = parseBottleExchange(req.body.bottleExchange);
+  if (req.authUser?.role === 'ADMIN' || ex.damagedBottles + ex.missingCharged <= 0) return ex;
+  const bottleProducts = await client.product.findMany({ where: { isReturnableBottle: true }, select: { bottleDepositFee: true } });
+  const listRate = bottleProducts.length > 0
+    ? Math.max(...bottleProducts.map((p: any) => Number(p.bottleDepositFee) || 0))
+    : 120;
+  if (listRate > 0 && ex.ratePerBottle < listRate) {
+    ex.ratePerBottle = listRate;
+    ex.bottleChargeAmount = round2((ex.damagedBottles + ex.missingCharged) * listRate);
+  }
+  return ex;
+}
+
 async function applyBottleExchangeTx(
   tx: any,
   customer: any,
@@ -5162,7 +5229,10 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
               }
             });
             if (!purchasedRecord) {
-              throw new Error(`Cannot return "${retProduct.name}": ${customer.name} has no completed purchase bill records for this product.`);
+              const noPurchaseMsg = `Cannot return "${retProduct.name}": ${customer.name} has no completed purchase bill records for this product.`;
+              // An offline bill already happened in the shop: save it and let an admin check it
+              if (!isOfflineSync) throw new Error(noPurchaseMsg);
+              reviewReasons.push(`return of "${retProduct.name}", which ${customer.name} has no bill for`);
             }
           }
           const retUnitPrice = ret.unitPrice !== undefined && !isNaN(parseFloat(ret.unitPrice)) && parseFloat(ret.unitPrice) >= 0
@@ -5257,7 +5327,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
       const customerReturnCredit = customer.returnCreditBalance || 0;
       const appliedCreditAmount = round2(Math.min(Math.max(0, reqAppliedCredit || 0), customerReturnCredit));
 
-      const bottleEx = parseBottleExchange(req.body.bottleExchange);
+      const bottleEx = await bottleExchangeFor(tx, req);
 
       subtotal = round2(subtotal);
       returnAmount = round2(returnAmount);
@@ -5401,10 +5471,8 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
 
       // 3.1 If paid by Cheque, record a CustomerPayment so Cheque Management can track & clear it
       if (isCheque && netTotal > 0) {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const endOfToday = new Date();
-        endOfToday.setHours(23, 59, 59, 999);
+        const startOfToday = lkDayStart();
+        const endOfToday = lkDayEnd();
         const rcptNum = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
         const chqPayment = await tx.customerPayment.create({
@@ -5508,10 +5576,8 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
       const settledReceipts: any[] = [];
 
       if (Array.isArray(settlePreviousBills) && settlePreviousBills.length > 0) {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const endOfToday = new Date();
-        endOfToday.setHours(23, 59, 59, 999);
+        const startOfToday = lkDayStart();
+        const endOfToday = lkDayEnd();
 
         for (const prevBill of settlePreviousBills) {
           const prevPayAmount = parseFloat(prevBill.amount);
@@ -5602,8 +5668,7 @@ app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
 
       // 7. Auto-verify Store Visit on bill completion
       try {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
+        const startOfToday = lkDayStart();
         const existingVisit = await tx.customerVisit.findFirst({
           where: {
             customerId,
@@ -7062,8 +7127,7 @@ app.get('/api/cheques/stats', async (_req: Request, res: Response) => {
       where: { paymentMethod: 'CHEQUE' }
     });
 
-    const now = new Date();
-    now.setHours(23, 59, 59, 999);
+    const now = lkDayEnd();
 
     let pendingCount = 0;
     let pendingAmount = 0;
@@ -7364,7 +7428,7 @@ app.post('/api/day-sheets/:id/mark-cash-checked', async (req: Request, res: Resp
     const updated = await prisma.lorryLoading.update({
       where: { id: sheet.id },
       data: {
-        notes: (sheet.notes || '').replace(CASH_SHORT_TAG, `[Cash short, checked by ${reviewer} on ${new Date().toISOString().slice(0, 10)}:`)
+        notes: (sheet.notes || '').replace(CASH_SHORT_TAG, `[Cash short, checked by ${reviewer} on ${lkDateDash(new Date())}:`)
       }
     });
     res.json(updated);
@@ -7409,7 +7473,7 @@ app.post('/api/orders/:id/mark-reviewed', async (req: Request, res: Response) =>
     const updated = await prisma.order.update({
       where: { id: order.id },
       data: {
-        notes: (order.notes || '').replace(NEEDS_REVIEW_TAG, `[Reviewed by ${reviewer} on ${new Date().toISOString().slice(0, 10)}:`)
+        notes: (order.notes || '').replace(NEEDS_REVIEW_TAG, `[Reviewed by ${reviewer} on ${lkDateDash(new Date())}:`)
       }
     });
     res.json(updated);
@@ -7629,7 +7693,10 @@ app.post('/api/orders', async (req: Request, res: Response) => {
               }
             });
             if (!purchasedRecord) {
-              throw new Error(`Cannot return "${retProduct.name}": ${customer.name} has no completed purchase bill records for this product.`);
+              const noPurchaseMsg = `Cannot return "${retProduct.name}": ${customer.name} has no completed purchase bill records for this product.`;
+              // An offline bill already happened in the shop: save it and let an admin check it
+              if (!isOfflineSync) throw new Error(noPurchaseMsg);
+              reviewReasons.push(`return of "${retProduct.name}", which ${customer.name} has no bill for`);
             }
           }
           const retUnitPrice = ret.unitPrice !== undefined && !isNaN(parseFloat(ret.unitPrice)) && parseFloat(ret.unitPrice) >= 0
@@ -7708,7 +7775,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
       const customerReturnCredit = customer.returnCreditBalance || 0;
       const appliedCreditAmount = round2(Math.min(Math.max(0, reqAppliedCredit || 0), customerReturnCredit));
 
-      const bottleEx = parseBottleExchange(req.body.bottleExchange);
+      const bottleEx = await bottleExchangeFor(tx, req);
 
       subtotal = round2(subtotal);
       returnAmount = round2(returnAmount);
@@ -7845,10 +7912,8 @@ app.post('/api/orders', async (req: Request, res: Response) => {
 
       // If paid by Cheque, create CustomerPayment for Cheque Management
       if (isCheque && netTotal > 0) {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const endOfToday = new Date();
-        endOfToday.setHours(23, 59, 59, 999);
+        const startOfToday = lkDayStart();
+        const endOfToday = lkDayEnd();
         const rcptNum = await nextSequenceNumber(tx, 'customerPayment', 'receiptNumber', `RCPT-${todayStr}-`, 4);
 
         const chqPayment = await tx.customerPayment.create({
@@ -7925,10 +7990,8 @@ app.post('/api/orders', async (req: Request, res: Response) => {
       // Settle previous bills if provided for warehouse direct customer
       const settledReceipts: any[] = [];
       if (Array.isArray(settlePreviousBills) && settlePreviousBills.length > 0 && customer.code !== 'WALK-IN') {
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-        const endOfToday = new Date();
-        endOfToday.setHours(23, 59, 59, 999);
+        const startOfToday = lkDayStart();
+        const endOfToday = lkDayEnd();
 
         for (const prevBill of settlePreviousBills) {
           const prevPayAmount = parseFloat(prevBill.amount);
@@ -7990,8 +8053,7 @@ app.post('/api/orders', async (req: Request, res: Response) => {
       // Auto-verify Store Visit if billed by lorry
       if (req.body.lorryId) {
         try {
-          const startOfToday = new Date();
-          startOfToday.setHours(0, 0, 0, 0);
+          const startOfToday = lkDayStart();
           const existingVisit = await tx.customerVisit.findFirst({
             where: {
               customerId: customer.id,
@@ -8291,7 +8353,7 @@ app.patch('/api/orders/:id/status', async (req: Request, res: Response) => {
       });
 
       const who = req.authUser ? (await tx.user.findUnique({ where: { id: req.authUser.id } }))?.fullName : null;
-      const cancelNote = `[Cancelled ${new Date().toISOString().slice(0, 10)} by ${who || 'admin'}${typeof reason === 'string' && reason.trim() ? `: ${reason.trim()}` : ''}]`;
+      const cancelNote = `[Cancelled ${lkDateDash(new Date())} by ${who || 'admin'}${typeof reason === 'string' && reason.trim() ? `: ${reason.trim()}` : ''}]`;
 
       return tx.order.update({
         where: { id },
@@ -8534,6 +8596,12 @@ app.post('/api/pre-orders/:id/fulfill', async (req: Request, res: Response) => {
     const { id } = req.params;
     const { orderId } = req.body;
 
+    const current = await prisma.preOrder.findUnique({ where: { id } });
+    if (!current) return res.status(404).json({ error: 'Pre-order not found' });
+    if (current.status !== 'PENDING') {
+      return res.status(400).json({ error: `This pre-order is already ${current.status.toLowerCase()}.` });
+    }
+
     const updated = await prisma.preOrder.update({
       where: { id },
       data: {
@@ -8565,6 +8633,9 @@ app.patch('/api/pre-orders/:id/cancel', async (req: Request, res: Response) => {
     const existing = await prisma.preOrder.findUnique({ where: { id } });
     if (!existing) {
       return res.status(404).json({ error: 'Pre-order not found' });
+    }
+    if (existing.status === 'FULFILLED') {
+      return res.status(400).json({ error: 'This pre-order was already delivered on a bill. Cancel that bill instead.' });
     }
 
     const updatedNotes = reason
@@ -8600,8 +8671,8 @@ app.patch('/api/pre-orders/:id/cancel', async (req: Request, res: Response) => {
 app.get('/api/reports/dashboard-stats', async (req: Request, res: Response) => {
   try {
     const { from, to } = req.query;
-    const startDate = from ? new Date(from as string) : new Date(new Date().setHours(0, 0, 0, 0));
-    const endDate = to ? new Date(to as string) : new Date(new Date().setHours(23, 59, 59, 999));
+    const startDate = from ? new Date(from as string) : lkDayStart();
+    const endDate = to ? new Date(to as string) : lkDayEnd();
 
     const [periodOrders, allProducts, customerBalances, lorries, periodExpenses, customerPaymentsPeriod, reps] = await Promise.all([
       prisma.order.findMany({
@@ -8701,7 +8772,7 @@ app.get('/api/reports/dashboard-stats', async (req: Request, res: Response) => {
 
     // Sales Reps live performance breakdown
 
-    const startOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    const startOfMonth = lkMonthStart();
     const mtdOrders = await prisma.order.findMany({
       where: {
         createdAt: { gte: startOfMonth },
@@ -8820,10 +8891,10 @@ app.get('/api/reports/lorry-performance', async (req: Request, res: Response) =>
 
     // Compute sales, cash, credit for each loading sheet
     const enrichedLoadings = loadings.map(load => {
-      const loadDateStr = new Date(load.date).toISOString().slice(0, 10);
+      const loadDateStr = lkDateDash(new Date(load.date));
       const matchingOrders = orders.filter(o => 
         o.lorryId === load.lorryId && 
-        new Date(o.createdAt).toISOString().slice(0, 10) === loadDateStr
+        lkDateDash(new Date(o.createdAt)) === loadDateStr
       );
 
       const ordersTotal = matchingOrders.reduce((acc, o) => acc + (o.netTotal || 0), 0);
@@ -9096,7 +9167,7 @@ app.get('/api/reports/rep-performance', async (req: Request, res: Response) => {
       };
     }
 
-    const startOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    const startOfMonth = lkMonthStart();
 
     const [reps, ordersInPeriod, mtdOrders, customersInPeriod] = await Promise.all([
       prisma.user.findMany({
@@ -9339,8 +9410,8 @@ app.get('/api/reports/route-sales', async (req: Request, res: Response) => {
 app.get('/api/reports/sales-summary', async (req: Request, res: Response) => {
   try {
     const { from, to, lorryId, routeId } = req.query;
-    const startDate = from ? new Date(from as string) : new Date(new Date().setHours(0, 0, 0, 0));
-    const endDate = to ? new Date(to as string) : new Date(new Date().setHours(23, 59, 59, 999));
+    const startDate = from ? new Date(from as string) : lkDayStart();
+    const endDate = to ? new Date(to as string) : lkDayEnd();
 
     const where: any = {
       createdAt: {
@@ -9443,8 +9514,8 @@ app.get('/api/reports/customer-balances', async (_req: Request, res: Response) =
 app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
   try {
     const { from, to } = req.query;
-    const startDate = from ? new Date(from as string) : new Date(new Date().setHours(0, 0, 0, 0));
-    const endDate = to ? new Date(to as string) : new Date(new Date().setHours(23, 59, 59, 999));
+    const startDate = from ? new Date(from as string) : lkDayStart();
+    const endDate = to ? new Date(to as string) : lkDayEnd();
 
     const [orders, lorries, periodExpenses] = await Promise.all([
       prisma.order.findMany({
@@ -9457,6 +9528,9 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
         },
         include: {
           items: {
+            include: { product: true }
+          },
+          returns: {
             include: { product: true }
           },
           customer: true,
@@ -9576,13 +9650,26 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
         channel.netRevenue += order.netTotal;
       }
 
-      const dateKey = order.createdAt.toISOString().slice(0, 10);
+      const dateKey = lkDateDash(order.createdAt);
       let dayStat = dailyMap.get(dateKey);
       if (!dayStat) {
         dayStat = { date: dateKey, revenue: 0, cost: 0, profit: 0, margin: 0 };
         dailyMap.set(dateKey, dayStat);
       }
       dayStat.revenue += order.netTotal;
+
+      // Good returns go back into stock to be sold again: the bill's revenue already went down by
+      // their value, so their cost comes off the cost of sales too. Damaged returns stay a loss.
+      for (const ret of (order as any).returns || []) {
+        if (ret.returnType !== 'RESALE' || !ret.product) continue;
+        const returnedCost = (ret.quantity || 0) * (ret.product.costPrice || 0);
+        cogs -= returnedCost;
+        if (channel) {
+          channel.cogs -= returnedCost;
+          channel.totalCost -= returnedCost;
+        }
+        dayStat.cost -= returnedCost;
+      }
 
       for (const item of order.items) {
         const prod = item.product;
@@ -9677,7 +9764,7 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
       }
 
       // Add expense to daily breakdown
-      const dateKey = exp.date.toISOString().slice(0, 10);
+      const dateKey = lkDateDash(exp.date);
       let dayStat = dailyMap.get(dateKey);
       if (!dayStat) {
         dayStat = { date: dateKey, revenue: 0, cost: 0, profit: 0, margin: 0 };
@@ -9762,23 +9849,23 @@ app.get('/api/analytics/distributor-performance', async (req: Request, res: Resp
       startDate = new Date(from as string);
       endDate = new Date(to as string);
     } else if (timeframe === 'today') {
-      startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-      endDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      startDate = lkDayStart(now);
+      endDate = lkDayEnd(now);
     } else if (timeframe === 'week') {
-      const d = new Date(now);
-      d.setDate(d.getDate() - 7);
-      startDate = new Date(d.setHours(0, 0, 0, 0));
-      endDate = new Date(now.setHours(23, 59, 59, 999));
+      startDate = lkDayStart(new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
+      endDate = lkDayEnd(now);
     } else if (timeframe === 'last_month') {
-      startDate = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
-      endDate = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+      const cur = businessYearMonth(now);
+      const prev = cur.month === 1 ? { year: cur.year - 1, month: 12 } : { year: cur.year, month: cur.month - 1 };
+      ({ start: startDate, end: endDate } = businessMonthRange(prev.year, prev.month));
     } else if (timeframe === 'year') {
-      startDate = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
-      endDate = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
+      const { year } = businessYearMonth(now);
+      startDate = new Date(`${year}-01-01T00:00:00.000+05:30`);
+      endDate = new Date(`${year}-12-31T23:59:59.999+05:30`);
     } else {
       // default: 'month' (Current month)
-      startDate = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-      endDate = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+      const cur = businessYearMonth(now);
+      ({ start: startDate, end: endDate } = businessMonthRange(cur.year, cur.month));
     }
 
     const orderWhere: any = {
@@ -9868,7 +9955,7 @@ app.get('/api/analytics/distributor-performance', async (req: Request, res: Resp
       }
 
       // Daily trend
-      const dateKey = order.createdAt.toISOString().slice(0, 10);
+      const dateKey = lkDateDash(order.createdAt);
       let dayItem = dailyMap.get(dateKey);
       if (!dayItem) {
         const dObj = new Date(order.createdAt);
@@ -10190,8 +10277,8 @@ app.get('/api/expenses', async (req: Request, res: Response) => {
 app.get('/api/expenses/summary', async (req: Request, res: Response) => {
   try {
     const { from, to } = req.query;
-    const startDate = from ? new Date(from as string) : new Date(new Date().setHours(0, 0, 0, 0));
-    const endDate = to ? new Date(to as string) : new Date(new Date().setHours(23, 59, 59, 999));
+    const startDate = from ? new Date(from as string) : lkDayStart();
+    const endDate = to ? new Date(to as string) : lkDayEnd();
 
     const [expenses, lorries] = await Promise.all([
       prisma.expense.findMany({
@@ -10316,9 +10403,10 @@ app.post('/api/expenses', async (req: Request, res: Response) => {
     const todayStr = businessDateStr(expenseDate);
     const expenseNumber = await nextSequenceNumber(prisma, 'expense', 'expenseNumber', `EXP-${todayStr}-`, 4);
 
-    // Auto-link active loading if lorryId is specified without loadingId
+    // Auto-link active loading if lorryId is specified without loadingId. Only cash paid out of
+    // the lorry's takings lowers what the driver hands over; office bank or cheque payments do not.
     let finalLoadingId = loadingId || null;
-    if (lorryId && !finalLoadingId) {
+    if (lorryId && !finalLoadingId && (paymentMethod || 'CASH') === 'CASH') {
       const activeLoading = await prisma.lorryLoading.findFirst({
         where: {
           lorryId,
@@ -11245,9 +11333,8 @@ app.get('/api/hr/attendance/staff/:employeeId', async (req: Request, res: Respon
     const year = parseInt(req.query.year as string, 10) || defY;
 
     const mStr = String(month).padStart(2, '0');
-    const lastDay = new Date(year, month, 0).getDate();
-    const startOfMonth = new Date(`${year}-${mStr}-01T00:00:00.000+05:30`);
-    const endOfMonth = new Date(`${year}-${mStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999+05:30`);
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const { start: startOfMonth, end: endOfMonth } = businessMonthRange(year, month);
 
     const [employee, records] = await Promise.all([
       prisma.employee.findUnique({ where: { id: employeeId } }),
@@ -11573,14 +11660,14 @@ app.get('/api/hr/payroll', async (req: Request, res: Response) => {
 app.get('/api/hr/payroll/preview/:employeeId', async (req: Request, res: Response) => {
   try {
     const { employeeId } = req.params;
-    const month = req.query.month ? parseInt(req.query.month as string, 10) : new Date().getMonth() + 1;
-    const year = req.query.year ? parseInt(req.query.year as string, 10) : new Date().getFullYear();
+    const nowLk = businessYearMonth();
+    const month = req.query.month ? parseInt(req.query.month as string, 10) : nowLk.month;
+    const year = req.query.year ? parseInt(req.query.year as string, 10) : nowLk.year;
 
     const employee = await prisma.employee.findUniqueOrThrow({ where: { id: employeeId } });
 
-    // Date bounds for the month
-    const startOfMonth = new Date(year, month - 1, 1);
-    const endOfMonth = new Date(year, month, 0, 23, 59, 59, 999);
+    // Date bounds for the month, in Sri Lanka time
+    const { start: startOfMonth, end: endOfMonth } = businessMonthRange(year, month);
 
     // 1. Attendance aggregation
     const attendances = await prisma.attendance.findMany({
@@ -11736,7 +11823,7 @@ app.post('/api/hr/payroll/generate', oneAtATime(req => `payroll:${req.body?.empl
 
     const parsedMonth = parseInt(month, 10);
     const parsedYear = parseInt(year, 10);
-    const endOfMonth = new Date(parsedYear, parsedMonth, 0, 23, 59, 59, 999);
+    const { end: endOfMonth } = businessMonthRange(parsedYear, parsedMonth);
 
     const bSalary = parseFloat(basicSalary) || employee.basicSalary;
     const ot = parseFloat(otAmount) || 0;
@@ -11842,7 +11929,7 @@ app.post('/api/hr/payroll/generate', oneAtATime(req => `payroll:${req.body?.empl
             advanceNumber: await nextSequenceNumber(tx, 'salaryAdvance', 'advanceNumber', `ADV-${businessDateStr()}-`, 4),
             employeeId,
             amount: advanceCarriedForward,
-            date: new Date(parsedYear, parsedMonth, 1),
+            date: (() => { const nm = nextMonthOf(parsedYear, parsedMonth); return businessMonthRange(nm.year, nm.month).start; })(),
             reason: `Advance balance carried from payslip ${payslipNumber}`,
             paymentMethod: 'CARRIED_FORWARD',
             status: 'PENDING',
@@ -12000,13 +12087,10 @@ app.delete('/api/hr/payroll/:id', async (req: Request, res: Response) => {
 // 12.5 HR DASHBOARD SUMMARY
 app.get('/api/hr/summary', async (_req: Request, res: Response) => {
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    const today = getSriLankaNow().startOfDay;
+    const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
 
-    const currentMonth = new Date().getMonth() + 1;
-    const currentYear = new Date().getFullYear();
+    const { month: currentMonth, year: currentYear } = businessYearMonth();
 
     const [employees, todayAttendances, pendingAdvances, monthPayrolls] = await Promise.all([
       prisma.employee.findMany(),
@@ -12254,7 +12338,7 @@ app.get('/api/bank/summary', async (_req: Request, res: Response) => {
     const totalBalance = accounts.reduce((s, a) => s + a.balance, 0);
 
     const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfMonth = lkMonthStart(now);
     const monthTxns = await prisma.bankTransaction.findMany({
       where: { transactedAt: { gte: startOfMonth } }
     });
