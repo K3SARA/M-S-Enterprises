@@ -879,14 +879,19 @@ async function syncFleetAndRepsToEmployees() {
       const driverPhone = lorry.driverPhone?.trim() || null;
       const expectedStatus = lorry.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE';
 
-      let emp = await prisma.employee.findFirst({
-        where: {
-          OR: [
-            { lorryId: lorry.id, designation: { contains: 'Driver' } },
-            { fullName: trimmedDriverName }
-          ]
-        }
+      // Match the driver by name only. Matching "whoever is linked to this lorry" used to
+      // rename the old driver's record when the driver changed, so the new driver took over
+      // the old one's salary, bank details, attendance and payslips.
+      const driverCandidates = await prisma.employee.findMany({
+        where: { userId: null, designation: { contains: 'Driver' } }
       });
+      let emp = driverCandidates.find(e => e.fullName.trim().toLowerCase() === trimmedDriverName.toLowerCase()) || null;
+
+      // Anyone else still linked to this lorry as its driver is no longer driving it.
+      const oldDrivers = driverCandidates.filter(e => e.lorryId === lorry.id && (!emp || e.id !== emp.id));
+      for (const old of oldDrivers) {
+        await prisma.employee.update({ where: { id: old.id }, data: { lorryId: null } });
+      }
 
       if (!emp) {
         const employeeNumber = await generateNextEmployeeNumber();
@@ -912,12 +917,11 @@ async function syncFleetAndRepsToEmployees() {
       } else {
         const updateData: any = {};
         if (emp.lorryId !== lorry.id) updateData.lorryId = lorry.id;
-        if (emp.fullName !== trimmedDriverName) updateData.fullName = trimmedDriverName;
-        if (callingName && emp.callingName !== callingName) updateData.callingName = callingName;
         if (driverPhone && emp.phone !== driverPhone) {
           updateData.phone = driverPhone;
         }
-        if (emp.status !== expectedStatus) updateData.status = expectedStatus;
+        // Never bring back someone the admin has let go.
+        if (emp.status !== 'TERMINATED' && emp.status !== expectedStatus) updateData.status = expectedStatus;
 
         if (Object.keys(updateData).length > 0) {
           await prisma.employee.update({
@@ -1265,9 +1269,22 @@ app.delete('/api/users/:id', async (req: Request, res: Response) => {
 // ========================================================
 
 // 1. Supplier Dashboard Overview
+// A supplier login may only see and send stock for its own supplier. Admins may pick any.
+// Returns the supplier id to use, or null after sending an error.
+async function supplierScopeFor(req: Request, res: Response, requested: any): Promise<string | null | undefined> {
+  if (req.authUser?.role !== 'SUPPLIER') return requested ? String(requested) : undefined;
+  const me = await prisma.user.findUnique({ where: { id: req.authUser.id }, select: { supplierId: true } });
+  if (!me?.supplierId) {
+    res.status(403).json({ error: 'This supplier login is not linked to a supplier. Ask an administrator.' });
+    return null;
+  }
+  return me.supplierId;
+}
+
 app.get('/api/supplier-portal/dashboard', async (req: Request, res: Response) => {
   try {
-    const { supplierId } = req.query;
+    const supplierId = await supplierScopeFor(req, res, req.query.supplierId);
+    if (supplierId === null) return;
 
     let targetSupplier: any = null;
     if (supplierId && typeof supplierId === 'string') {
@@ -1276,7 +1293,7 @@ app.get('/api/supplier-portal/dashboard', async (req: Request, res: Response) =>
       });
     }
 
-    if (!targetSupplier) {
+    if (!targetSupplier && req.authUser?.role !== 'SUPPLIER') {
       targetSupplier = await prisma.supplier.findFirst({
         orderBy: { createdAt: 'asc' }
       });
@@ -1501,9 +1518,11 @@ app.get('/api/supplier-portal/dashboard', async (req: Request, res: Response) =>
 });
 
 // 2. Supplier Dispatches New Stock to Distributor Warehouse (PO / Dispatch)
-app.post('/api/supplier-portal/dispatch', async (req: Request, res: Response) => {
+app.post('/api/supplier-portal/dispatch', oneAtATime(() => 'supplier-portal-dispatch'), async (req: Request, res: Response) => {
   try {
-    const { supplierId, items, notes, supplierInvoiceNumber } = req.body;
+    const { items, notes, supplierInvoiceNumber } = req.body;
+    const supplierId = await supplierScopeFor(req, res, req.body.supplierId);
+    if (supplierId === null) return;
     if (!supplierId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'supplierId and at least one item are required' });
     }
@@ -1514,90 +1533,68 @@ app.post('/api/supplier-portal/dispatch', async (req: Request, res: Response) =>
     }
 
     let subtotal = 0;
-    const poItemsData = items.map((item: any) => {
-      const qty = Number(item.quantity) || 0;
-      const freeQty = Number(item.freeQuantity) || 0;
-      const cost = Number(item.costPrice) || 0;
+    const poItemsData: any[] = [];
+    for (const item of items) {
+      const qty = Number(item?.quantity) || 0;
+      const freeQty = Number(item?.freeQuantity) || 0;
+      const cost = Number(item?.costPrice) || 0;
+      if (!item?.productId) return res.status(400).json({ error: 'Every line needs a product.' });
+      if (qty < 0 || freeQty < 0 || cost < 0) return res.status(400).json({ error: 'Quantities and prices cannot be negative.' });
+      if (qty + freeQty <= 0) return res.status(400).json({ error: 'Every line needs a quantity.' });
       const lineTotal = qty * cost;
       subtotal += lineTotal;
-      return {
-        productId: item.productId,
-        quantity: qty,
-        freeQuantity: freeQty,
-        costPrice: cost,
-        lineTotal
-      };
-    });
-
-    const orderNumber = `SUP-DISP-${businessDateStr()}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    const newPO = await prisma.purchaseOrder.create({
-      data: {
-        orderNumber,
-        supplierInvoiceNumber: supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null,
-        supplierId,
-        status: 'RECEIVED',
-        paymentStatus: 'UNPAID',
-        paymentMethod: 'BANK_TRANSFER',
-        date: new Date(),
-        subtotal,
-        totalAmount: subtotal,
-        paidAmount: 0,
-        notes: notes ? String(notes).trim() : 'Dispatched via Supplier Portal',
-        receivedAt: new Date(),
-        items: {
-          create: poItemsData
-        }
-      },
-      include: {
-        items: {
-          include: { product: true }
-        }
-      }
-    });
-
-    // Update warehouse stock & log stock movement
-    for (const item of poItemsData) {
-      await prisma.product.update({
-        where: { id: item.productId },
-        data: {
-          currentStock: { increment: item.quantity },
-          freeStock: { increment: item.freeQuantity },
-          costPrice: item.costPrice > 0 ? item.costPrice : undefined
-        }
-      });
-
-      await prisma.stockMovement.create({
-        data: {
-          productId: item.productId,
-          type: 'INBOUND',
-          quantity: item.quantity,
-          isFreeIssue: false,
-          referenceId: newPO.id,
-          notes: `Supplier Portal Dispatch: ${orderNumber}`
-        }
-      });
-
-      if (item.freeQuantity > 0) {
-        await prisma.stockMovement.create({
-          data: {
-            productId: item.productId,
-            type: 'INBOUND',
-            quantity: item.freeQuantity,
-            isFreeIssue: true,
-            referenceId: newPO.id,
-            notes: `Supplier Portal Free Issue: ${orderNumber}`
-          }
-        });
-      }
+      poItemsData.push({ productId: String(item.productId), quantity: qty, freeQuantity: freeQty, costPrice: cost, lineTotal });
     }
 
-    // Update supplier outstanding balance
-    await prisma.supplier.update({
-      where: { id: supplierId },
-      data: {
-        outstandingBalance: { increment: subtotal }
+    const newPO = await prisma.$transaction(async (tx: any) => {
+      const orderNumber = await nextSequenceNumber(tx, 'purchaseOrder', 'orderNumber', `SUP-DISP-${businessDateStr()}-`, 4);
+      const po = await tx.purchaseOrder.create({
+        data: {
+          orderNumber,
+          supplierInvoiceNumber: supplierInvoiceNumber ? String(supplierInvoiceNumber).trim() : null,
+          supplierId,
+          status: 'RECEIVED',
+          paymentStatus: subtotal > 0 ? 'UNPAID' : 'PAID',
+          paymentMethod: 'BANK_TRANSFER',
+          date: new Date(),
+          subtotal,
+          totalAmount: subtotal,
+          paidAmount: 0,
+          notes: notes ? String(notes).trim() : 'Dispatched via Supplier Portal',
+          receivedAt: new Date(),
+          items: { create: poItemsData }
+        },
+        include: { items: { include: { product: true } } }
+      });
+
+      // Update warehouse stock & log stock movement
+      for (const item of poItemsData) {
+        await tx.product.update({
+          where: { id: item.productId },
+          data: {
+            currentStock: { increment: item.quantity },
+            freeStock: { increment: item.freeQuantity },
+            // A supplier login must not change the cost price used for profit; only an admin can.
+            costPrice: item.costPrice > 0 && req.authUser?.role !== 'SUPPLIER' ? item.costPrice : undefined
+          }
+        });
+        if (item.quantity > 0) {
+          await tx.stockMovement.create({
+            data: { productId: item.productId, type: 'INBOUND', quantity: item.quantity, isFreeIssue: false, referenceId: po.id, notes: `Supplier Portal Dispatch: ${orderNumber}` }
+          });
+        }
+        if (item.freeQuantity > 0) {
+          await tx.stockMovement.create({
+            data: { productId: item.productId, type: 'INBOUND', quantity: item.freeQuantity, isFreeIssue: true, referenceId: po.id, notes: `Supplier Portal Free Issue: ${orderNumber}` }
+          });
+        }
       }
+
+      await tx.supplier.update({
+        where: { id: supplierId },
+        data: { outstandingBalance: { increment: subtotal } }
+      });
+      return po;
     });
 
     return res.status(201).json(newPO);
@@ -1608,9 +1605,12 @@ app.post('/api/supplier-portal/dispatch', async (req: Request, res: Response) =>
 });
 
 // 3. List All Suppliers
-app.get('/api/supplier-portal/suppliers', async (_req: Request, res: Response) => {
+app.get('/api/supplier-portal/suppliers', async (req: Request, res: Response) => {
   try {
+    const ownId = await supplierScopeFor(req, res, undefined);
+    if (ownId === null) return;
     const suppliers = await prisma.supplier.findMany({
+      where: ownId ? { id: ownId } : undefined,
       orderBy: { name: 'asc' },
       include: {
         _count: {
@@ -1777,19 +1777,24 @@ async function getOrLinkDriverEmployee(lorryId?: string, opts: { allowSync?: boo
   const find = async () => {
     const lorry = await prisma.lorry.findUnique({ where: { id: lorryId } });
     if (!lorry) return null;
-    const byLorry = await prisma.employee.findFirst({
+    // The lorry's current driver name comes first, so a driver who has moved on is not
+    // marked present just because their old record still points at this lorry.
+    if (lorry.driverName?.trim()) {
+      const wanted = lorry.driverName.trim().toLowerCase();
+      const drivers = await prisma.employee.findMany({
+        where: { designation: { contains: 'Driver' }, status: 'ACTIVE' }
+      });
+      const byName = drivers.find(e => e.fullName.trim().toLowerCase() === wanted);
+      if (byName) {
+        return byName.lorryId === lorry.id
+          ? byName
+          : prisma.employee.update({ where: { id: byName.id }, data: { lorryId: lorry.id } });
+      }
+      return null;
+    }
+    return prisma.employee.findFirst({
       where: { lorryId: lorry.id, designation: { contains: 'Driver' }, status: 'ACTIVE' }
     });
-    if (byLorry) return byLorry;
-    if (lorry.driverName?.trim()) {
-      const byName = await prisma.employee.findFirst({
-        where: { fullName: lorry.driverName.trim(), designation: { contains: 'Driver' }, status: 'ACTIVE' }
-      });
-      if (byName) {
-        return prisma.employee.update({ where: { id: byName.id }, data: { lorryId: lorry.id } });
-      }
-    }
-    return null;
   };
 
   let employee = await find();
@@ -1928,7 +1933,9 @@ app.get('/api/rep/attendance/today', async (req: Request, res: Response) => {
 // 2. POST Rep Check-In (Morning Route Departure)
 app.post('/api/rep/attendance/check-in', async (req: Request, res: Response) => {
   try {
-    const { userId, lorryId, latitude, longitude, notes } = req.body;
+    const { lorryId, latitude, longitude, notes } = req.body;
+    // A rep can only mark their own attendance; an admin may mark it for anyone.
+    const userId = req.authUser && req.authUser.role !== 'ADMIN' ? req.authUser.id : req.body.userId;
     const employee = await getOrLinkRepEmployee(userId, lorryId, { allowSync: true });
     if (!employee) {
       return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
@@ -2037,7 +2044,9 @@ app.post('/api/rep/attendance/check-in', async (req: Request, res: Response) => 
 // 3. POST Rep Check-Out (Evening Shift End / Route Settlement)
 app.post('/api/rep/attendance/check-out', async (req: Request, res: Response) => {
   try {
-    const { userId, lorryId, latitude, longitude, notes } = req.body;
+    const { lorryId, latitude, longitude, notes } = req.body;
+    // A rep can only mark their own attendance; an admin may mark it for anyone.
+    const userId = req.authUser && req.authUser.role !== 'ADMIN' ? req.authUser.id : req.body.userId;
     const employee = await getOrLinkRepEmployee(userId, lorryId, { allowSync: true });
     if (!employee) {
       return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
@@ -2489,6 +2498,7 @@ app.post('/api/database/wipe-all', async (req: Request, res: Response) => {
       await tx.lorryLoading.deleteMany();
       await tx.lorryLocationHistory.deleteMany();
       await tx.lorryStock.deleteMany();
+      await tx.supplierPayment.deleteMany();
       await tx.purchaseOrderItem.deleteMany();
       await tx.purchaseOrder.deleteMany();
       await tx.productionRunItem.deleteMany();
@@ -4135,7 +4145,7 @@ app.put('/api/lorries/:id', async (req: Request, res: Response) => {
       data.driverName = driverName.trim();
     }
     if (driverPhone !== undefined) {
-      data.driverPhone = driverPhone.trim();
+      data.driverPhone = driverPhone ? String(driverPhone).trim() : null;
     }
     if (routeId !== undefined) {
       data.routeId = routeId || null;
@@ -12422,8 +12432,8 @@ app.post('/api/customers/:id/bottle-adjust', async (req: Request, res: Response)
   try {
     const { id } = req.params;
     const { adjustmentType, quantity, ratePerBottle = 120.0, notes, userId } = req.body;
-    const qty = Math.max(1, parseInt(quantity, 10) || 0);
-    if (!qty) {
+    const qty = parseInt(quantity, 10);
+    if (!(qty > 0)) {
       return res.status(400).json({ error: 'Valid positive quantity is required.' });
     }
 
@@ -12480,7 +12490,42 @@ app.post('/api/customers/:id/bottle-adjust', async (req: Request, res: Response)
         },
       });
 
-      return { emptyBottleBalance: newBal, transaction };
+      // A damage or missing-bottle charge is money the shop owes: put it on a bill so it is
+      // collected like any other credit, instead of only sitting in the bottle history.
+      let chargeBill: any = null;
+      if (totalFeeCharged > 0) {
+        const todayStr = businessDateStr();
+        const orderNumber = await nextSequenceNumber(tx, 'order', 'orderNumber', `ORD-${todayStr}-`, 4);
+        chargeBill = await tx.order.create({
+          data: {
+            orderNumber,
+            customerId: id,
+            routeId: customer.routeId || null,
+            status: 'DELIVERED',
+            paymentStatus: 'UNPAID',
+            paymentMethod: 'CREDIT',
+            subtotal: 0,
+            damagedBottles,
+            missingBottles: missingCharged,
+            bottleChargeAmount: totalFeeCharged,
+            netTotal: totalFeeCharged,
+            cashReceived: 0,
+            paidAmount: 0,
+            balanceAmount: totalFeeCharged,
+            notes: `Bottle charge: ${qty} ${damagedBottles ? 'damaged' : 'missing'} bottle(s) x Rs. ${rate}`,
+          },
+        });
+        await tx.customer.update({
+          where: { id },
+          data: { outstandingBalance: { increment: totalFeeCharged } },
+        });
+        await tx.customerBottleTransaction.update({
+          where: { id: transaction.id },
+          data: { orderId: chargeBill.id },
+        });
+      }
+
+      return { emptyBottleBalance: newBal, transaction, chargeBill };
     });
 
     res.json({ success: true, ...result });
