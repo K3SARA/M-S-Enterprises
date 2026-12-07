@@ -5007,7 +5007,7 @@ async function applyBottleExchangeTx(
 // ========================================================
 // Office manager receives physical bills from driver and enters them.
 // Stock is deducted from the LORRY's floating stock (not warehouse).
-app.post('/api/lorries/:id/bills', async (req: Request, res: Response) => {
+app.post('/api/lorries/:id/bills', oneAtATime(req => `customer:${req.body?.customerId || 'walk-in'}`), async (req: Request, res: Response) => {
   const { id: lorryId } = req.params;
   const {
     paperBillNumber,
@@ -5789,11 +5789,22 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
       let totalReturnedFree = 0;
       const settledProductIds = new Set<string>();
 
+      // One line per product: a product listed twice is counted once, as the sum of its lines
+      const mergedReturns = new Map<string, { productId: string; returnedQty: number; returnedFreeQty: number }>();
+      for (const r of Array.isArray(returns) ? returns : []) {
+        if (!r?.productId) continue;
+        const cur = mergedReturns.get(r.productId) || { productId: r.productId, returnedQty: 0, returnedFreeQty: 0 };
+        cur.returnedQty += Math.max(0, parseInt(r.returnedQty, 10) || 0);
+        cur.returnedFreeQty += Math.max(0, parseInt(r.returnedFreeQty, 10) || 0);
+        mergedReturns.set(r.productId, cur);
+      }
+
       // Process each returned product
-      for (const ret of returns || []) {
-        const returnQty = parseInt(ret.returnedQty, 10) || 0;
-        const returnFreeQty = parseInt(ret.returnedFreeQty, 10) || 0;
-        if (returnQty < 0 && returnFreeQty < 0) continue;
+      for (const ret of mergedReturns.values()) {
+        if (!ret?.productId) continue;
+        // A count cannot be below zero; a mistyped minus would otherwise be saved as a negative return
+        const returnQty = Math.max(0, parseInt(String(ret.returnedQty), 10) || 0);
+        const returnFreeQty = Math.max(0, parseInt(String(ret.returnedFreeQty), 10) || 0);
 
         totalReturned += Math.max(0, returnQty);
         totalReturnedFree += Math.max(0, returnFreeQty);
@@ -6779,7 +6790,7 @@ app.get('/api/customers/:id/returnable-products', async (req: Request, res: Resp
 });
 
 // Record customer payment (settles credit balance owed with bill-to-bill knock-off)
-app.post('/api/customers/:id/payments', async (req: Request, res: Response) => {
+app.post('/api/customers/:id/payments', oneAtATime(req => `customer:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const {
@@ -7010,7 +7021,7 @@ app.get('/api/customers/:id/payments', async (req: Request, res: Response) => {
 });
 
 // Void / Delete customer payment (restores credit balance and reverses allocations)
-app.delete('/api/customer-payments/:id', async (req: Request, res: Response) => {
+app.delete('/api/customer-payments/:id', oneAtATime(req => `cheque:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const payment = await prisma.customerPayment.findUniqueOrThrow({
@@ -7512,7 +7523,7 @@ app.get('/api/orders/:id', async (req: Request, res: Response) => {
 });
 
 // Create counter POS order (Direct warehouse sale for Walk-in or direct customers)
-app.post('/api/orders', async (req: Request, res: Response) => {
+app.post('/api/orders', oneAtATime(req => `customer:${req.body?.customerId || 'walk-in'}`), async (req: Request, res: Response) => {
   const {
     customerId,
     walkInName,
@@ -8536,6 +8547,16 @@ app.post('/api/pre-orders', async (req: Request, res: Response) => {
     }
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'At least one item is required for a pre-order.' });
+    }
+    for (const i of items) {
+      const q = Number(i?.quantity);
+      if (!i?.productId || !Number.isInteger(q) || q <= 0) {
+        return res.status(400).json({ error: 'Every pre-order line needs a product and a whole quantity above zero.' });
+      }
+    }
+    const knownProducts = await prisma.product.count({ where: { id: { in: Array.from(new Set(items.map((i: any) => String(i.productId)))) } } });
+    if (knownProducts !== new Set(items.map((i: any) => String(i.productId))).size) {
+      return res.status(400).json({ error: 'One of the products on this pre-order no longer exists. Refresh and try again.' });
     }
 
     const createdPreOrder = await prisma.$transaction(async (tx) => {
