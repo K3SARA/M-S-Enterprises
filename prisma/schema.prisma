@@ -347,6 +347,7 @@ model OrderItem {
   discountPercent Float   @default(0.0) // Item discount percentage
   discountAmount  Float   @default(0.0) // Item discount amount
   lineTotal       Float
+  unitCost        Float? // Cost per unit when sold, so later cost changes do not change past profit
 }
 
 model OrderReturn {
@@ -360,6 +361,7 @@ model OrderReturn {
   total      Float // Line total (quantity * unitPrice)
   returnType String   @default("DAMAGE") // "DAMAGE" (market return/expired) or "RESALE" (good condition)
   reason     String? // Return reason description
+  unitCost   Float? // Cost per unit when returned, so later cost changes do not change past profit
   createdAt  DateTime @default(now())
 
   @@index([orderId])

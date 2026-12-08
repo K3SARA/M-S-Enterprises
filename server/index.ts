@@ -1630,7 +1630,9 @@ app.get('/api/supplier-portal/suppliers', async (req: Request, res: Response) =>
 // Live Target & Achieved Progress for Mobile Sales Rep
 app.get('/api/reps/my-targets', async (req: Request, res: Response) => {
   try {
-    const { userId, lorryId } = req.query;
+    const { lorryId } = req.query;
+    // A rep sees only their own figures; an admin may look up anyone.
+    const userId = req.authUser && req.authUser.role !== 'ADMIN' ? req.authUser.id : req.query.userId;
 
     let targetUser: any = null;
     if (userId && typeof userId === 'string') {
@@ -1873,7 +1875,9 @@ function getSriLankaNow() {
 // 1. GET Rep Attendance Status for Today
 app.get('/api/rep/attendance/today', async (req: Request, res: Response) => {
   try {
-    const { userId, lorryId } = req.query;
+    const { lorryId } = req.query;
+    // A rep sees only their own figures; an admin may look up anyone.
+    const userId = req.authUser && req.authUser.role !== 'ADMIN' ? req.authUser.id : req.query.userId;
     const employee = await getOrLinkRepEmployee(userId as string, lorryId as string, { allowSync: true });
     if (!employee) {
       return res.status(404).json({ error: 'No staff (HR) record is linked to this user. Ask the admin to add or link it in HR > Employees.' });
@@ -2147,7 +2151,9 @@ app.post('/api/rep/attendance/check-out', async (req: Request, res: Response) =>
 // 4. GET Live Salary Slip & Payroll Preview for Rep
 app.get('/api/rep/salary-slip/current', async (req: Request, res: Response) => {
   try {
-    const { userId, lorryId, month: qMonth, year: qYear, role } = req.query;
+    const { lorryId, month: qMonth, year: qYear, role } = req.query;
+    // A rep sees only their own figures; an admin may look up anyone.
+    const userId = req.authUser && req.authUser.role !== 'ADMIN' ? req.authUser.id : req.query.userId;
     let employee: any;
     if (role === 'DRIVER') {
       employee = await getOrLinkDriverEmployee(lorryId as string, { allowSync: true });
@@ -2457,6 +2463,8 @@ app.post('/api/backup/import', async (req: Request, res: Response) => {
     if (data.settings) {
       await saveSettings({ ...getSettings(), ...data.settings });
     }
+    // Older backups have no saved cost on their bill lines
+    await fillMissingSavedCosts();
 
     return res.json({
       success: true,
@@ -5178,7 +5186,9 @@ app.post('/api/lorries/:id/bills', oneAtATime(req => `customer:${req.body?.custo
           unitPrice: itemUnitPrice,
           discountPercent: itemDiscountPercent,
           discountAmount: itemDiscountAmount,
-          lineTotal
+          lineTotal,
+          // Today's cost is kept on the line, so a later cost change does not change this sale's profit
+          unitCost: product.costPrice || 0
         });
 
         // 1. Deduct from Lorry Floating Stock:
@@ -5258,7 +5268,8 @@ app.post('/api/lorries/:id/bills', oneAtATime(req => `customer:${req.body?.custo
             unitPrice: retUnitPrice,
             total: lineTotal,
             returnType,
-            reason: ret.reason?.trim() || (returnType === 'DAMAGE' ? 'Market return / Damaged / Expired' : 'Good condition return')
+            reason: ret.reason?.trim() || (returnType === 'DAMAGE' ? 'Market return / Damaged / Expired' : 'Good condition return'),
+            unitCost: retProduct.costPrice || 0
           });
 
           if (returnType === 'RESALE' && activeLoading) {
@@ -6020,7 +6031,7 @@ app.get('/api/lorries/transfers', async (req: Request, res: Response) => {
 });
 
 // Execute Lorry-to-Lorry Stock Transfer or Mutual Exchange
-app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
+app.post('/api/lorries/transfer-stock', oneAtATime(req => `lorry-transfer:${[String(req.body?.fromLorryId), String(req.body?.toLorryId)].sort().join('|')}`), async (req: Request, res: Response) => {
   const { fromLorryId, toLorryId, items, exchangeItems, notes } = req.body;
 
   if (!fromLorryId || !toLorryId) {
@@ -6054,6 +6065,29 @@ app.post('/api/lorries/transfer-stock', async (req: Request, res: Response) => {
   }
 
   try {
+    // The same transfer sent again (a retry on a weak signal, or a double tap) within two
+    // minutes is not moved a second time: the first one is returned instead.
+    const sig = (lines: any[], dir: string) => lines.map(l => `${dir}:${l.productId}:${l.quantity}:${l.freeQuantity}`);
+    const wantedSig = [...sig(forwardItems, 'F'), ...sig(reverseItems, 'R')].sort().join('|');
+    const recentTransfers = await prisma.lorryStockTransfer.findMany({
+      where: { fromLorryId, toLorryId, createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } },
+      include: { items: true },
+      orderBy: { createdAt: 'desc' }
+    });
+    const repeat = recentTransfers.find(t =>
+      [...sig(t.items.filter(i => i.direction !== 'REVERSE'), 'F'), ...sig(t.items.filter(i => i.direction === 'REVERSE'), 'R')].sort().join('|') === wantedSig
+    );
+    if (repeat) {
+      return res.json({
+        success: true,
+        transferNumber: repeat.transferNumber,
+        transferId: repeat.id,
+        forwardCount: forwardItems.length,
+        reverseCount: reverseItems.length,
+        duplicate: true
+      });
+    }
+
     const result = await prisma.$transaction(async (tx) => {
       const [fromLorry, toLorry] = await Promise.all([
         tx.lorry.findUniqueOrThrow({ where: { id: fromLorryId }, include: { lorryStocks: true } }),
@@ -7662,7 +7696,9 @@ app.post('/api/orders', oneAtATime(req => `customer:${req.body?.customerId || 'w
           unitPrice: itemUnitPrice,
           discountPercent: itemDiscountPercent,
           discountAmount: itemDiscountAmount,
-          lineTotal
+          lineTotal,
+          // Today's cost is kept on the line, so a later cost change does not change this sale's profit
+          unitCost: product.costPrice || 0
         });
 
         // Deduct from Warehouse Stock (Promotional free units consume freeStock first)
@@ -7733,7 +7769,8 @@ app.post('/api/orders', oneAtATime(req => `customer:${req.body?.customerId || 'w
             unitPrice: retUnitPrice,
             total: retTotal,
             returnType,
-            reason: ret.reason?.trim() || (returnType === 'DAMAGE' ? 'Market return / Damaged / Expired' : 'Good condition return')
+            reason: ret.reason?.trim() || (returnType === 'DAMAGE' ? 'Market return / Damaged / Expired' : 'Good condition return'),
+            unitCost: retProduct.costPrice || 0
           });
 
           if (returnType === 'RESALE') {
@@ -9586,6 +9623,10 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
       })
     ]);
 
+    // The cost saved on the bill line when it was sold; bills from before costs were saved
+    // fall back to the product's cost today.
+    const savedCost = (row: any) => (row.unitCost ?? row.product?.costPrice ?? 0);
+
     let grossRevenue = 0;
     let discounts = 0;
     let netRevenue = 0;
@@ -9693,7 +9734,7 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
       // their value, so their cost comes off the cost of sales too. Damaged returns stay a loss.
       for (const ret of (order as any).returns || []) {
         if (ret.returnType !== 'RESALE' || !ret.product) continue;
-        const returnedCost = (ret.quantity || 0) * (ret.product.costPrice || 0);
+        const returnedCost = (ret.quantity || 0) * savedCost(ret);
         cogs -= returnedCost;
         if (channel) {
           channel.cogs -= returnedCost;
@@ -9706,7 +9747,7 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
         const prod = item.product;
         const soldQty = item.quantity;
         const freeQty = item.freeQuantity || 0;
-        const itemCogs = soldQty * prod.costPrice;
+        const itemCogs = soldQty * savedCost(item);
         // Cost is NOT counted on free issues (free promotional units are acquired at Rs. 0.00 cost)
         const itemFreeCost = 0;
         const itemLineTotal = item.lineTotal;
@@ -9818,6 +9859,8 @@ app.get('/api/reports/profit-and-loss', async (req: Request, res: Response) => {
     const productBreakdown = Array.from(productStatsMap.values()).map(p => {
       p.grossProfit = p.revenue - p.totalCost;
       p.margin = p.revenue > 0 ? (p.grossProfit / p.revenue) * 100 : 0;
+      // Average cost per unit actually sold in this period (costs saved on the bills)
+      if (p.unitsSold > 0) p.costPrice = round2(p.cogs / p.unitsSold);
       return p;
     }).sort((a, b) => b.grossProfit - a.grossProfit);
 
@@ -12612,11 +12655,107 @@ app.use('/api', (req: Request, res: Response) => {
   res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
 });
 
+// Bill lines and returns keep the cost they were sold at (unitCost). The hosted server adds the
+// column with "prisma db push"; the desktop app copies its database once and never updates it,
+// so the column is added here when it is missing. Safe to run every start.
+async function ensureSavedCostColumns() {
+  const url = String(process.env.DATABASE_URL || '');
+  try {
+    if (url.startsWith('file:')) {
+      for (const table of ['OrderItem', 'OrderReturn']) {
+        const cols: any[] = await prisma.$queryRawUnsafe(`PRAGMA table_info("${table}")`);
+        if (!cols.some(c => c.name === 'unitCost')) {
+          await prisma.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN "unitCost" REAL`);
+          console.log(`[Startup] Added saved cost column to ${table}`);
+        }
+      }
+    } else if (url.startsWith('postgres')) {
+      for (const table of ['OrderItem', 'OrderReturn']) {
+        await prisma.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN IF NOT EXISTS "unitCost" DOUBLE PRECISION`);
+      }
+    }
+  } catch (err) {
+    console.error('[Startup] Could not check the saved cost columns:', err);
+  }
+}
+
+// Bills made before costs were saved get the cost the product had at the time, worked out from
+// the goods-received (GRN) and production history: the latest cost on or before the bill date,
+// else the earliest one after it, else today's cost. Only empty costs are filled, once.
+async function fillMissingSavedCosts() {
+  try {
+    const [itemsToFill, returnsToFill] = await Promise.all([
+      prisma.orderItem.findMany({ where: { unitCost: null }, select: { id: true, productId: true, order: { select: { createdAt: true } } } }),
+      prisma.orderReturn.findMany({ where: { unitCost: null }, select: { id: true, productId: true, createdAt: true } })
+    ]);
+    if (itemsToFill.length === 0 && returnsToFill.length === 0) return;
+
+    const [grnLines, runs, products] = await Promise.all([
+      prisma.purchaseOrderItem.findMany({
+        where: { costPrice: { gt: 0 }, purchaseOrder: { status: 'RECEIVED' } },
+        select: { productId: true, costPrice: true, purchaseOrder: { select: { receivedAt: true, date: true } } }
+      }),
+      prisma.productionRun.findMany({
+        where: { status: 'COMPLETED', unitCost: { gt: 0 } },
+        select: { unitCost: true, completedAt: true, updatedAt: true, recipe: { select: { productId: true } } }
+      }),
+      prisma.product.findMany({ select: { id: true, costPrice: true } })
+    ]);
+
+    const history = new Map<string, { t: number; cost: number }[]>();
+    const add = (productId: string, when: Date | null | undefined, cost: number) => {
+      if (!productId || !when || !(cost > 0)) return;
+      const list = history.get(productId) || [];
+      list.push({ t: new Date(when).getTime(), cost });
+      history.set(productId, list);
+    };
+    for (const g of grnLines) add(g.productId, g.purchaseOrder.receivedAt || g.purchaseOrder.date, g.costPrice);
+    for (const r of runs) add(r.recipe?.productId, r.completedAt || r.updatedAt, r.unitCost);
+    for (const list of history.values()) list.sort((a, b) => a.t - b.t);
+    const todayCost = new Map(products.map(p => [p.id, p.costPrice || 0]));
+
+    const costAt = (productId: string, when: Date): number => {
+      const list = history.get(productId);
+      if (list && list.length > 0) {
+        const t = new Date(when).getTime();
+        let found: number | null = null;
+        for (const h of list) {
+          if (h.t <= t) found = h.cost; else break;
+        }
+        return round2(found ?? list[0].cost);
+      }
+      return todayCost.get(productId) || 0;
+    };
+
+    // Group rows that get the same cost, so the database is updated in a few large steps
+    const fill = async (rows: { id: string; productId: string; when: Date }[], model: 'orderItem' | 'orderReturn') => {
+      const byCost = new Map<number, string[]>();
+      for (const r of rows) {
+        const c = costAt(r.productId, r.when);
+        const ids = byCost.get(c) || [];
+        ids.push(r.id);
+        byCost.set(c, ids);
+      }
+      for (const [cost, ids] of byCost) {
+        for (let i = 0; i < ids.length; i += 500) {
+          await (prisma as any)[model].updateMany({ where: { id: { in: ids.slice(i, i + 500) }, unitCost: null }, data: { unitCost: cost } });
+        }
+      }
+    };
+    await fill(itemsToFill.map(i => ({ id: i.id, productId: i.productId, when: i.order.createdAt })), 'orderItem');
+    await fill(returnsToFill.map(r => ({ id: r.id, productId: r.productId, when: r.createdAt })), 'orderReturn');
+    console.log(`[Startup] Saved the sale-time cost on ${itemsToFill.length} older bill lines and ${returnsToFill.length} returns`);
+  } catch (err) {
+    console.error('[Startup] Could not fill in costs for older bills:', err);
+  }
+}
+
 // Settings are read from the database before the first request is answered
-loadSettingsFromDatabase().finally(() => {
+ensureSavedCostColumns().then(() => loadSettingsFromDatabase()).finally(() => {
   app.listen(Number(PORT), HOST, async () => {
     console.log(`[Express Backend] Distributor Server active on http://${HOST}:${PORT}`);
     await seedIfEmpty();
     await syncFleetAndRepsToEmployees();
+    await fillMissingSavedCosts();
   });
 });
