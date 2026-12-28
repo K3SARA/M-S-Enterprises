@@ -119,6 +119,8 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
   const [showAdminPasscodeModal, setShowAdminPasscodeModal] = useState<boolean>(false);
   const [adminOverridePasscode, setAdminOverridePasscode] = useState<string | null>(null);
   const [authorizedByName, setAuthorizedByName] = useState<string | null>(null);
+  // Set when the server says this bill takes the shop over its credit limit or credit days
+  const [creditStopMessage, setCreditStopMessage] = useState<string | null>(null);
 
   const [, setLoading] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -830,7 +832,19 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
       // Refresh list & stocks
       await loadData();
     } catch (err: any) {
-      setErrorMessage(err.response?.data?.error || err.message || 'Failed to submit bill.');
+      const msg: string = err.response?.data?.error || err.message || 'Failed to submit bill.';
+      if (msg.startsWith('HARD CREDIT STOP:')) {
+        // This bill takes the shop over its credit limit (or past its credit days): ask for the PIN.
+        // A PIN that was already typed was not accepted, so ask for it again.
+        const reason = msg.replace('HARD CREDIT STOP:', '').replace(/\s*Admin Passcode is required.*$/i, '').trim();
+        setAdminOverridePasscode(null);
+        setAuthorizedByName(null);
+        setCreditStopMessage(reason || null);
+        setShowAdminPasscodeModal(true);
+        setErrorMessage(null);
+      } else {
+        setErrorMessage(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -2153,18 +2167,25 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
       <AdminPasscodeModal
         isOpen={showAdminPasscodeModal}
         customer={selectedCustomer || null}
-        onClose={() => setShowAdminPasscodeModal(false)}
+        reason={creditStopMessage || undefined}
+        onClose={() => { setShowAdminPasscodeModal(false); setCreditStopMessage(null); }}
         onAuthorize={(pin, authName) => {
           setAdminOverridePasscode(pin);
           setAuthorizedByName(authName);
           setShowAdminPasscodeModal(false);
+          if (creditStopMessage) {
+            setCreditStopMessage(null);
+            setErrorMessage(`Approved by ${authName}. Save the bill again to finish it.`);
+          }
         }}
         onSwitchToCash={() => {
           setPaymentMethod('CASH');
+          setCreditStopMessage(null);
           setShowAdminPasscodeModal(false);
         }}
         onSwitchToCheque={() => {
           setPaymentMethod('CHEQUE');
+          setCreditStopMessage(null);
           setShowAdminPasscodeModal(false);
         }}
         currency={formatMoney(0).split(' ')[0]}

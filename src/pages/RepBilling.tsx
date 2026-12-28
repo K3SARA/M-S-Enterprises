@@ -192,6 +192,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
   const [adminOverridePasscode, setAdminOverridePasscode] = useState<string | null>(null);
   // Set when the server says the bill is outside the selling limits (price, discount, free units)
   const [priceCheckMessage, setPriceCheckMessage] = useState<string | null>(null);
+  const [creditStopMessage, setCreditStopMessage] = useState<string | null>(null);
   const [authorizedByName, setAuthorizedByName] = useState<string | null>(null);
 
   // Rep Attendance & Salary Slip State
@@ -2299,6 +2300,17 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         setPriceCheckMessage(msg.replace('PRICE CHECK:', '').trim());
         setShowAdminPasscodeModal(true);
         setErrorMessage(msg.replace('PRICE CHECK:', '').trim());
+      } else if (msg.startsWith('HARD CREDIT STOP:')) {
+        // This bill takes the shop over its credit limit (or past its credit days):
+        // open the PIN pad so an admin can approve it, or the rep can switch to cash / cheque.
+        // A PIN that was already typed was not accepted, so ask for it again.
+        const reason = msg.replace('HARD CREDIT STOP:', '').replace(/\s*Admin Passcode is required.*$/i, '').trim();
+        setAdminOverridePasscode(null);
+        setAuthorizedByName(null);
+        setPriceCheckMessage(null);
+        setCreditStopMessage(reason || null);
+        setShowAdminPasscodeModal(true);
+        setErrorMessage(null);
       } else {
         setErrorMessage(msg.replace('PRICE CHECK:', '').trim());
       }
@@ -5614,23 +5626,26 @@ export const RepBilling: React.FC<RepBillingProps> = ({
         customer={selectedCustomer}
         title={priceCheckMessage ? 'Price Approval Needed' : undefined}
         subtitle={priceCheckMessage ? 'Outside the selling limits' : undefined}
-        reason={priceCheckMessage || undefined}
-        onClose={() => { setShowAdminPasscodeModal(false); setPriceCheckMessage(null); }}
+        reason={priceCheckMessage || creditStopMessage || undefined}
+        onClose={() => { setShowAdminPasscodeModal(false); setPriceCheckMessage(null); setCreditStopMessage(null); }}
         onAuthorize={(pin, authName) => {
           setAdminOverridePasscode(pin);
           setAuthorizedByName(authName);
           setShowAdminPasscodeModal(false);
-          if (priceCheckMessage) {
+          if (priceCheckMessage || creditStopMessage) {
             setPriceCheckMessage(null);
-            setErrorMessage(`Approved by ${authName}. Tap Complete Bill again to save it.`);
+            setCreditStopMessage(null);
+            setErrorMessage(`Approved by ${authName}. Tap Confirm & Issue Bill again to save it.`);
           }
         }}
         onSwitchToCash={priceCheckMessage ? undefined : () => {
           setPaymentMethod('CASH');
+          setCreditStopMessage(null);
           setShowAdminPasscodeModal(false);
         }}
         onSwitchToCheque={priceCheckMessage ? undefined : () => {
           setPaymentMethod('CHEQUE');
+          setCreditStopMessage(null);
           setShowAdminPasscodeModal(false);
         }}
       />
