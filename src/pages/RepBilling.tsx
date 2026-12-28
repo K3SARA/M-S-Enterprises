@@ -91,6 +91,7 @@ import { LiveSyncService } from '../services/liveSync';
 import { executeSystemPrint } from '../utils/bluetoothPrinter';
 import { resolveTierUnitPrice } from '../utils/pricing';
 import { EmptyBottleBar, EmptyBottleState } from '../components/EmptyBottleBar';
+import { localDateStr } from '../utils/dates';
 
 interface CartItem {
   productId: string;
@@ -169,7 +170,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
   const [partialCashAmount, setPartialCashAmount] = useState<string>('');
   const [chequeNumber, setChequeNumber] = useState<string>('');
   const [bankName, setBankName] = useState<string>('');
-  const [chequeDate, setChequeDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [chequeDate, setChequeDate] = useState<string>(() => localDateStr());
   // Bill Discount State
   const [billDiscountType, setBillDiscountType] = useState<'%' | 'Rs'>('%');
   const [billDiscountValue, setBillDiscountValue] = useState<number>(0);
@@ -247,8 +248,8 @@ export const RepBilling: React.FC<RepBillingProps> = ({
     end.setHours(23, 59, 59, 999);
     return { from: start.toISOString(), to: end.toISOString() };
   });
-  const [customBillsStart, setCustomBillsStart] = useState<string>(() => new Date().toISOString().slice(0, 10));
-  const [customBillsEnd, setCustomBillsEnd] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [customBillsStart, setCustomBillsStart] = useState<string>(() => localDateStr());
+  const [customBillsEnd, setCustomBillsEnd] = useState<string>(() => localDateStr());
 
   // Smart Route Optimization & Geofenced Visit State
   const [routeOptimization, setRouteOptimization] = useState<RouteOptimizationResult | null>(null);
@@ -2335,7 +2336,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
     setPartialCashAmount('');
     setChequeNumber('');
     setBankName('');
-    setChequeDate(new Date().toISOString().split('T')[0]);
+    setChequeDate(localDateStr());
     setCheckoutSuccessOrder(null);
     setCurrentStep(1);
     setCustomerSearch('');

@@ -476,15 +476,19 @@ export const Customers: React.FC<{ onViewInvoice?: (order: Order) => void }> = (
                             const qtyStr = window.prompt('Enter number of good empty bottles returned by customer:', String(historyCustomer.emptyBottleBalance || 1));
                             const qty = parseInt(qtyStr || '0', 10);
                             if (qty > 0) {
-                              await BottleService.adjustCustomerBottles(historyCustomer.id, {
-                                adjustmentType: 'RETURN_GOOD',
-                                quantity: qty,
-                                notes: 'Manual bottle return settlement in Customers drawer'
-                              });
-                              const updatedLedger = await BottleService.getCustomerLedger(historyCustomer.id);
-                              setBottleLedger(updatedLedger.transactions || []);
-                              setHistoryCustomer({ ...historyCustomer, emptyBottleBalance: updatedLedger.emptyBottleBalance });
-                              await loadData();
+                              try {
+                                await BottleService.adjustCustomerBottles(historyCustomer.id, {
+                                  adjustmentType: 'RETURN_GOOD',
+                                  quantity: qty,
+                                  notes: 'Manual bottle return settlement in Customers drawer'
+                                });
+                                const updatedLedger = await BottleService.getCustomerLedger(historyCustomer.id);
+                                setBottleLedger(updatedLedger.transactions || []);
+                                setHistoryCustomer({ ...historyCustomer, emptyBottleBalance: updatedLedger.emptyBottleBalance });
+                                await loadData();
+                              } catch (err: any) {
+                                window.alert(err.response?.data?.error || err.message || 'Could not record the bottle return.');
+                              }
                             }
                           }}
                           className="px-3 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-bold transition shadow-2xs"

@@ -20,6 +20,7 @@ import {
 import { SupplierService, PurchaseOrderService, ProductService } from '../services/api';
 import { Supplier, PurchaseOrder, Product } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
+import { localDateStr } from '../utils/dates';
 
 interface InboundItemRow {
   productId: string;
@@ -125,7 +126,7 @@ export const Suppliers: React.FC = () => {
   // Inbound GRN Form State
   const [grnSupplierId, setGrnSupplierId] = useState<string>('');
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState<string>('');
-  const [grnDate, setGrnDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [grnDate, setGrnDate] = useState<string>(localDateStr());
   const [grnPaymentStatus, setGrnPaymentStatus] = useState<'PAID' | 'PARTIAL' | 'UNPAID'>('PAID');
   const [grnPaymentMethod, setGrnPaymentMethod] = useState<'BANK_TRANSFER' | 'CASH' | 'CHEQUE'>('BANK_TRANSFER');
   const [grnPaidAmount, setGrnPaidAmount] = useState<string>('');
@@ -243,7 +244,7 @@ export const Suppliers: React.FC = () => {
     const targetSupId = preselectedSupplierId || (suppliers.length > 0 ? suppliers[0].id : '');
     setGrnSupplierId(targetSupId);
     setSupplierInvoiceNumber('');
-    setGrnDate(new Date().toISOString().slice(0, 10));
+    setGrnDate(localDateStr());
     setGrnPaymentStatus('PAID');
     setGrnPaymentMethod('BANK_TRANSFER');
     setGrnNotes('');

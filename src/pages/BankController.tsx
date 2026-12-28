@@ -22,6 +22,7 @@ import {
 import { BankService } from '../services/api';
 import { BankAccount, BankTransaction, BankSummary, BankTransactionType, BankTransactionCategory } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
+import { localDateStr } from '../utils/dates';
 
 // ─── Helpers ────────────────────────────────────────────
 const ACCOUNT_COLORS = [
@@ -50,7 +51,7 @@ const TYPE_META: Record<BankTransactionType, { label: string; icon: React.Compon
 
 const fmt = (n: number, formatMoney: (n: number) => string) => formatMoney(n);
 
-const today = () => new Date().toISOString().split('T')[0];
+const today = () => localDateStr();
 
 // ─── Add Account Modal ───────────────────────────────────
 interface AccountModalProps {

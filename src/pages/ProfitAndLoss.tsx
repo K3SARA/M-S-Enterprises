@@ -18,6 +18,7 @@ import { ReportService } from '../services/api';
 import { ProfitAndLossReport } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
 import { DateRangeFilter, DatePreset } from '../components/DateRangeFilter';
+import { localDateStr } from '../utils/dates';
 
 export const ProfitAndLoss: React.FC = () => {
   const { formatMoney } = useCurrency();
@@ -113,7 +114,7 @@ export const ProfitAndLoss: React.FC = () => {
     const encodedUri = encodeURI(csv);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Profit_Loss_Report_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `Profit_Loss_Report_${localDateStr()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

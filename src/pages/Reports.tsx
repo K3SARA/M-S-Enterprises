@@ -20,6 +20,7 @@ import { StockMovement, Customer, LorryPerformanceReport, RepPerformanceReport, 
 import { useCurrency } from '../context/CurrencyContext';
 import { DateRangeFilter, DatePreset } from '../components/DateRangeFilter';
 import { ProfitAndLoss } from './ProfitAndLoss';
+import { localDateStr } from '../utils/dates';
 
 export const Reports: React.FC = () => {
   const { formatMoney } = useCurrency();
@@ -255,7 +256,7 @@ export const Reports: React.FC = () => {
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `distributor_report_${activeTab.toLowerCase()}_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `distributor_report_${activeTab.toLowerCase()}_${localDateStr()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

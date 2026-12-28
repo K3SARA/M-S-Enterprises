@@ -26,6 +26,7 @@ import { ExpenseService, LorryService } from '../services/api';
 import { Expense, ExpenseCategory, ExpenseSummary, Lorry } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
 import { DateRangeFilter, DatePreset } from '../components/DateRangeFilter';
+import { localDateStr } from '../utils/dates';
 
 interface CategoryConfig {
   label: string;
@@ -117,7 +118,7 @@ export const Expenses: React.FC = () => {
   const [formCategory, setFormCategory] = useState<ExpenseCategory>('FUEL');
   const [formTitle, setFormTitle] = useState<string>('');
   const [formAmount, setFormAmount] = useState<string>('');
-  const [formDate, setFormDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [formDate, setFormDate] = useState<string>(localDateStr());
   const [formPaymentMethod, setFormPaymentMethod] = useState<'CASH' | 'BANK_TRANSFER' | 'CHEQUE'>('CASH');
   const [formLorryId, setFormLorryId] = useState<string>('');
   const [formPaidTo, setFormPaidTo] = useState<string>('');
@@ -191,7 +192,7 @@ export const Expenses: React.FC = () => {
     setFormCategory('FUEL');
     setFormTitle('');
     setFormAmount('');
-    setFormDate(new Date().toISOString().slice(0, 10));
+    setFormDate(localDateStr());
     setFormPaymentMethod('CASH');
     setFormLorryId('');
     setFormPaidTo('');
@@ -206,7 +207,7 @@ export const Expenses: React.FC = () => {
     setFormCategory(exp.category);
     setFormTitle(exp.title);
     setFormAmount(exp.amount.toString());
-    setFormDate(exp.date ? new Date(exp.date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10));
+    setFormDate(exp.date ? localDateStr(new Date(exp.date)) : localDateStr());
     setFormPaymentMethod(exp.paymentMethod || 'CASH');
     setFormLorryId(exp.lorryId || '');
     setFormPaidTo(exp.paidTo || '');
@@ -293,7 +294,7 @@ export const Expenses: React.FC = () => {
     const encodedUri = encodeURI(csv);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `expenses_report_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `expenses_report_${localDateStr()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

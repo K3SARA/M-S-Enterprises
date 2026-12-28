@@ -30,6 +30,7 @@ import { CreditRiskBadge, CustomerAgingCard } from '../components/CreditRiskBadg
 import { AdminPasscodeModal } from '../components/AdminPasscodeModal';
 import { resolveTierUnitPrice } from '../utils/pricing';
 import { EmptyBottleBar, EmptyBottleState } from '../components/EmptyBottleBar';
+import { localDateStr } from '../utils/dates';
 
 interface BillItemRow {
   productId: string;
@@ -80,7 +81,7 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
   const [cashReceived, setCashReceived] = useState<string>('');
   const [chequeNumber, setChequeNumber] = useState<string>('');
   const [bankName, setBankName] = useState<string>('');
-  const [chequeDate, setChequeDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [chequeDate, setChequeDate] = useState<string>(() => localDateStr());
   const [notes, setNotes] = useState<string>('');
 
   // Bill-wise discount
@@ -826,7 +827,7 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
       setCashReceived('');
       setChequeNumber('');
       setBankName('');
-      setChequeDate(new Date().toISOString().split('T')[0]);
+      setChequeDate(localDateStr());
       setNotes('');
 
       // Refresh list & stocks

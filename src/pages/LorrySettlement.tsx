@@ -98,7 +98,7 @@ export const LorrySettlement: React.FC = () => {
             returnedFreeQty: retFree
           };
         });
-        const expSum = active.expenses?.reduce((acc, e) => acc + e.amount, 0) || 0;
+        const expSum = active.expenses?.filter(e => (e.paymentMethod || 'CASH') === 'CASH').reduce((acc, e) => acc + e.amount, 0) || 0;
         const netCash = Math.max(0, active.cashCollected - expSum);
         setReturnRows(rows);
         setCashHandover(netCash.toString());
@@ -135,7 +135,8 @@ export const LorrySettlement: React.FC = () => {
   };
 
   const totalDiscrepancy = calculateTotalDiscrepancy();
-  const totalRouteExpenses = activeLoading?.expenses?.reduce((acc, e) => acc + e.amount, 0) || 0;
+  // Only cash spent from the lorry's takings comes off the cash to hand over
+  const totalRouteExpenses = activeLoading?.expenses?.filter(e => (e.paymentMethod || 'CASH') === 'CASH').reduce((acc, e) => acc + e.amount, 0) || 0;
   const netExpectedCash = Math.max(0, (activeLoading?.cashCollected || 0) - totalRouteExpenses);
   const cashDifference = (parseFloat(cashHandover) || 0) - netExpectedCash;
 

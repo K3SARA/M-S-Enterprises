@@ -486,7 +486,8 @@ async function verifyAdminCreditPasscode(
   const limiterKey = rateKey ? `override:${rateKey}` : null;
   if (limiterKey) {
     const locked = loginLockedFor(limiterKey);
-    if (locked > 0) return { authorized: false, lockedSeconds: Math.ceil(locked / 1000) };
+    // loginLockedFor gives whole minutes
+    if (locked > 0) return { authorized: false, lockedSeconds: locked * 60 };
   }
 
   const settings = getSettings();
@@ -4327,8 +4328,8 @@ app.get('/api/lorries/:id/trail', async (req: Request, res: Response) => {
     let endDate: Date;
 
     if (date && typeof date === 'string') {
-      startDate = new Date(`${date}T00:00:00.000Z`);
-      endDate = new Date(`${date}T23:59:59.999Z`);
+      startDate = new Date(`${date}T00:00:00.000+05:30`);
+      endDate = new Date(`${date}T23:59:59.999+05:30`);
     } else {
       // Default to last 24 hours
       endDate = new Date();
@@ -4693,14 +4694,24 @@ app.post('/api/lorries/:id/load', async (req: Request, res: Response) => {
 // UNLOAD STOCK FROM LORRY BACK TO CENTRAL WAREHOUSE
 // (e.g. during morning loading when returning leftover or wrong stock)
 // ========================================================
-app.post('/api/lorries/:id/unload', async (req: Request, res: Response) => {
+app.post('/api/lorries/:id/unload', oneAtATime(req => `lorry-unload:${req.params.id}`), async (req: Request, res: Response) => {
   const { id: lorryId } = req.params;
-  const { items, notes } = req.body;
+  const { notes } = req.body;
   // items: [{ productId: string, quantity: number, freeQuantity?: number }]
 
-  if (!Array.isArray(items) || items.length === 0) {
+  if (!Array.isArray(req.body.items) || req.body.items.length === 0) {
     return res.status(400).json({ error: 'At least one item is required for lorry unloading.' });
   }
+  // One line per product, so the same product listed twice cannot take more than the lorry has
+  const merged = new Map<string, { productId: string; quantity: number; freeQuantity: number }>();
+  for (const i of req.body.items) {
+    if (!i?.productId) continue;
+    const cur = merged.get(i.productId) || { productId: i.productId, quantity: 0, freeQuantity: 0 };
+    cur.quantity += wholeQty(i.quantity);
+    cur.freeQuantity += wholeQty(i.freeQuantity);
+    merged.set(i.productId, cur);
+  }
+  const items = Array.from(merged.values());
 
   try {
     const result = await prisma.$transaction(async (tx) => {
@@ -4711,8 +4722,8 @@ app.post('/api/lorries/:id/unload', async (req: Request, res: Response) => {
 
       // Verify lorry stock availability for all requested items
       for (const item of items) {
-        const qty = parseInt(item.quantity, 10) || 0;
-        const freeQty = parseInt(item.freeQuantity, 10) || 0;
+        const qty = item.quantity;
+        const freeQty = item.freeQuantity;
         if (qty <= 0 && freeQty <= 0) continue;
 
         const lorryStock = await tx.lorryStock.findUnique({
@@ -4750,14 +4761,14 @@ app.post('/api/lorries/:id/unload', async (req: Request, res: Response) => {
       let totalUnloadedUnits = 0;
 
       for (const item of items) {
-        const qty = parseInt(item.quantity, 10) || 0;
-        const freeQty = parseInt(item.freeQuantity, 10) || 0;
+        const qty = item.quantity;
+        const freeQty = item.freeQuantity;
         if (qty <= 0 && freeQty <= 0) continue;
 
         totalUnloadedUnits += (qty + freeQty);
 
-        // 1. Decrement Lorry Stock
-        await tx.lorryStock.update({
+        // 1. Decrement Lorry Stock (checked again after, in case a bill used the stock meanwhile)
+        const afterUnload = await tx.lorryStock.update({
           where: {
             lorryId_productId: {
               lorryId,
@@ -4769,6 +4780,9 @@ app.post('/api/lorries/:id/unload', async (req: Request, res: Response) => {
             freeQuantity: freeQty > 0 ? { decrement: freeQty } : undefined
           }
         });
+        if (afterUnload.quantity < 0 || afterUnload.freeQuantity < 0) {
+          throw new Error(`Lorry ${lorry.vehicleNumber} no longer has that much stock to unload. Refresh and try again.`);
+        }
 
         // 2. Increment Central Warehouse Stock
         await tx.product.update({
@@ -5932,7 +5946,8 @@ app.post('/api/lorries/:id/settle', async (req: Request, res: Response) => {
 
       // Day-end cash: the expected figure is kept, and any shortage is written on the sheet and
       // shown to the admin, instead of being overwritten by what was handed over
-      const routeExpenses = await tx.expense.aggregate({ where: { loadingId }, _sum: { amount: true } });
+      // Only cash spent from the lorry's takings; bank or cheque payments did not come out of it
+      const routeExpenses = await tx.expense.aggregate({ where: { loadingId, paymentMethod: 'CASH' }, _sum: { amount: true } });
       const sheetNow = await tx.lorryLoading.findUniqueOrThrow({ where: { id: loadingId } });
       const expectedCash = round2(Math.max(0, (sheetNow.cashCollected || 0) - (routeExpenses._sum.amount || 0)));
       const handedOver = cashHandover !== undefined && cashHandover !== null && cashHandover !== ''
@@ -8575,7 +8590,7 @@ app.get('/api/customers/:id/pre-orders', async (req: Request, res: Response) => 
 });
 
 // POST create a pre-order (from RepBilling, BillEntry, or Admin)
-app.post('/api/pre-orders', async (req: Request, res: Response) => {
+app.post('/api/pre-orders', oneAtATime(req => `pre-order:${req.body?.customerId}`), async (req: Request, res: Response) => {
   try {
     const { customerId, lorryId, userId, source = 'REP', notes, items } = req.body;
 
@@ -8594,6 +8609,17 @@ app.post('/api/pre-orders', async (req: Request, res: Response) => {
     const knownProducts = await prisma.product.count({ where: { id: { in: Array.from(new Set(items.map((i: any) => String(i.productId)))) } } });
     if (knownProducts !== new Set(items.map((i: any) => String(i.productId))).size) {
       return res.status(400).json({ error: 'One of the products on this pre-order no longer exists. Refresh and try again.' });
+    }
+
+    // The same pre-order sent twice (double tap, slow network) is saved once
+    const wanted = billItemsSignature(items);
+    const recentSame = await prisma.preOrder.findMany({
+      where: { customerId, status: 'PENDING', createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } },
+      include: { customer: { include: { route: true } }, lorry: true, items: { include: { product: true } } }
+    });
+    const duplicate = recentSame.find(p => billItemsSignature(p.items) === wanted);
+    if (duplicate) {
+      return res.status(200).json(duplicate);
     }
 
     const createdPreOrder = await prisma.$transaction(async (tx) => {
@@ -10479,8 +10505,9 @@ app.post('/api/expenses', async (req: Request, res: Response) => {
 
     // Auto-link active loading if lorryId is specified without loadingId. Only cash paid out of
     // the lorry's takings lowers what the driver hands over; office bank or cheque payments do not.
-    let finalLoadingId = loadingId || null;
-    if (lorryId && !finalLoadingId && (paymentMethod || 'CASH') === 'CASH') {
+    const isCashExpense = (paymentMethod || 'CASH') === 'CASH';
+    let finalLoadingId = isCashExpense ? (loadingId || null) : null;
+    if (lorryId && !finalLoadingId && isCashExpense) {
       const activeLoading = await prisma.lorryLoading.findFirst({
         where: {
           lorryId,
@@ -10553,6 +10580,22 @@ app.put('/api/expenses/:id', async (req: Request, res: Response) => {
     if (notes !== undefined) data.notes = notes?.trim() || null;
     if (lorryId !== undefined) data.lorryId = lorryId || null;
     if (loadingId !== undefined) data.loadingId = loadingId || null;
+
+    // Only cash paid out of a lorry's takings comes off that lorry's day-end cash. When the
+    // lorry or the payment method changes, link the expense to the right day sheet again.
+    const existing = await prisma.expense.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'Expense not found.' });
+    const finalMethod = data.paymentMethod ?? existing.paymentMethod;
+    const finalLorryId = data.lorryId !== undefined ? data.lorryId : existing.lorryId;
+    if (finalMethod !== 'CASH' || !finalLorryId) {
+      data.loadingId = null;
+    } else if (loadingId === undefined && (finalLorryId !== existing.lorryId || existing.paymentMethod !== 'CASH')) {
+      const activeLoading = await prisma.lorryLoading.findFirst({
+        where: { lorryId: finalLorryId, status: { in: ['LOADED', 'IN_TRANSIT'] } },
+        orderBy: { date: 'desc' }
+      });
+      data.loadingId = activeLoading?.id || null;
+    }
 
     const updated = await prisma.expense.update({
       where: { id },
@@ -10827,7 +10870,10 @@ app.post('/api/manufacturing/production-runs', async (req: Request, res: Respons
       }
     });
 
-    const outputQty = actualQuantity !== undefined ? parseInt(actualQuantity, 10) : plannedQty;
+    const outputQty = actualQuantity !== undefined && actualQuantity !== '' ? parseInt(actualQuantity, 10) : plannedQty;
+    if (!Number.isInteger(outputQty) || outputQty <= 0) {
+      return res.status(400).json({ error: 'Enter how many units were made (a whole number above zero).' });
+    }
     const outputYield = recipe.outputYield || 1;
     const batchMultiplier = outputQty / outputYield;
 
@@ -10890,12 +10936,15 @@ app.post('/api/manufacturing/production-runs', async (req: Request, res: Respons
       if (completeImmediately) {
         // 1. Deduct raw materials from warehouse stock
         for (const item of itemsData) {
-          await tx.product.update({
+          const used = await tx.product.update({
             where: { id: item.productId },
             data: {
               currentStock: { decrement: Math.round(item.actualQuantity) }
             }
           });
+          if (used.currentStock < 0) {
+            throw new Error(`Not enough "${used.name}" in the warehouse for this batch: it needs ${Math.round(item.actualQuantity)}, only ${used.currentStock + Math.round(item.actualQuantity)} in stock.`);
+          }
 
           await tx.stockMovement.create({
             data: {
@@ -10959,7 +11008,12 @@ app.post('/api/manufacturing/production-runs/:id/complete', oneAtATime(req => `p
       });
     }
 
-    const outputQty = actualQuantity !== undefined ? parseInt(actualQuantity, 10) : run.targetQuantity;
+    const outputQty = actualQuantity !== undefined && actualQuantity !== '' ? parseInt(actualQuantity, 10) : run.targetQuantity;
+    if (!Number.isInteger(outputQty) || outputQty <= 0) {
+      return res.status(400).json({ error: 'Enter how many units were actually made (a whole number above zero).' });
+    }
+    // The batch cost is spread over what was actually made, not what was planned
+    const actualUnitCost = run.totalProductionCost > 0 ? run.totalProductionCost / outputQty : 0;
     const completedAt = new Date();
 
     const updatedRun = await prisma.$transaction(async (tx) => {
@@ -10969,12 +11023,15 @@ app.post('/api/manufacturing/production-runs/:id/complete', oneAtATime(req => `p
 
       // 1. Deduct raw materials
       for (const item of run.items) {
-        await tx.product.update({
+        const used = await tx.product.update({
           where: { id: item.productId },
           data: {
             currentStock: { decrement: Math.round(item.actualQuantity) }
           }
         });
+        if (used.currentStock < 0) {
+          throw new Error(`Not enough "${used.name}" in the warehouse for this batch: it needs ${Math.round(item.actualQuantity)}, only ${used.currentStock + Math.round(item.actualQuantity)} in stock.`);
+        }
 
         await tx.stockMovement.create({
           data: {
@@ -10992,7 +11049,7 @@ app.post('/api/manufacturing/production-runs/:id/complete', oneAtATime(req => `p
         where: { id: run.recipe.productId },
         data: {
           currentStock: { increment: outputQty },
-          costPrice: run.unitCost > 0 ? parseFloat(run.unitCost.toFixed(2)) : undefined
+          costPrice: actualUnitCost > 0 ? parseFloat(actualUnitCost.toFixed(2)) : undefined
         }
       });
 
@@ -11011,6 +11068,7 @@ app.post('/api/manufacturing/production-runs/:id/complete', oneAtATime(req => `p
         data: {
           status: 'COMPLETED',
           actualQuantity: outputQty,
+          unitCost: actualUnitCost,
           completedAt,
           notes: notes !== undefined ? notes : run.notes
         },
@@ -11876,10 +11934,14 @@ app.post('/api/hr/payroll/generate', oneAtATime(req => `payroll:${req.body?.empl
       performanceBonus,
       otherDeductions,
       paymentMethod = 'CASH',
-      paymentStatus = 'PAID',
       notes,
       syncToExpense = true
     } = req.body;
+    // The web app sends autoPayNow (the "Mark as PAID immediately" box). Unticked means the
+    // payslip waits for "Mark Paid", and no salary expense is booked yet.
+    const paymentStatus: string = req.body.paymentStatus
+      ? String(req.body.paymentStatus).toUpperCase()
+      : (req.body.autoPayNow === false ? 'APPROVED' : 'PAID');
 
     if (!employeeId || !month || !year) {
       return res.status(400).json({ error: 'Employee, month, and year are required.' });
@@ -12062,10 +12124,15 @@ app.get('/api/hr/payroll/:id', async (req: Request, res: Response) => {
   }
 });
 
-app.put('/api/hr/payroll/:id/status', async (req: Request, res: Response) => {
+app.put('/api/hr/payroll/:id/status', oneAtATime(req => `payroll-status:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { status, paymentMethod } = req.body;
+    const { paymentMethod } = req.body;
+    // The web app sends "paymentStatus"; older callers sent "status"
+    const status = String(req.body.paymentStatus ?? req.body.status ?? '').toUpperCase();
+    if (!['PENDING', 'APPROVED', 'PAID'].includes(status)) {
+      return res.status(400).json({ error: 'Payment status must be PENDING, APPROVED or PAID.' });
+    }
 
     const existing = await prisma.payroll.findUniqueOrThrow({
       where: { id },
@@ -12073,12 +12140,18 @@ app.put('/api/hr/payroll/:id/status', async (req: Request, res: Response) => {
     });
 
     const updated = await prisma.$transaction(async (tx) => {
+      // Taken back from PAID: the salary was not paid after all, so its expense goes too
+      if (status !== 'PAID' && existing.expenseId) {
+        await tx.expense.deleteMany({ where: { id: existing.expenseId } });
+        await tx.payroll.update({ where: { id }, data: { expenseId: null } });
+      }
+
       const payroll = await tx.payroll.update({
         where: { id },
         data: {
           paymentStatus: status,
           paymentMethod: paymentMethod || existing.paymentMethod,
-          paidAt: status === 'PAID' ? new Date() : existing.paidAt
+          paidAt: status === 'PAID' ? (existing.paidAt || new Date()) : null
         },
         include: { employee: true }
       });
@@ -12289,8 +12362,8 @@ app.get('/api/bank/transactions', async (req: Request, res: Response) => {
     if (category) where.category = category;
     if (from || to) {
       where.transactedAt = {};
-      if (from) where.transactedAt.gte = new Date(from);
-      if (to) where.transactedAt.lte = new Date(to + 'T23:59:59.999Z');
+      if (from) where.transactedAt.gte = /^\d{4}-\d{2}-\d{2}$/.test(from) ? new Date(`${from}T00:00:00.000+05:30`) : new Date(from);
+      if (to) where.transactedAt.lte = /^\d{4}-\d{2}-\d{2}$/.test(to) ? new Date(`${to}T23:59:59.999+05:30`) : new Date(to); // Sri Lanka days
     }
     const transactions = await prisma.bankTransaction.findMany({
       where,
@@ -12492,7 +12565,7 @@ app.get('/api/customers/:id/bottle-ledger', async (req: Request, res: Response) 
   }
 });
 
-app.post('/api/customers/:id/bottle-adjust', async (req: Request, res: Response) => {
+app.post('/api/customers/:id/bottle-adjust', oneAtATime(req => `customer:${req.params.id}`), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { adjustmentType, quantity, ratePerBottle = 120.0, notes, userId } = req.body;
@@ -12504,6 +12577,10 @@ app.post('/api/customers/:id/bottle-adjust', async (req: Request, res: Response)
     const result = await prisma.$transaction(async (tx: any) => {
       const customer = await tx.customer.findUniqueOrThrow({ where: { id } });
       const currentBal = customer.emptyBottleBalance || 0;
+      // Every adjustment settles bottles the shop holds; it cannot settle (or charge for) more
+      if (qty > currentBal) {
+        throw new Error(`${customer.name} holds only ${currentBal} empty bottle(s), so ${qty} cannot be settled.`);
+      }
       const rate = parseFloat(ratePerBottle) > 0 ? parseFloat(ratePerBottle) : 120.0;
 
       let newBal = currentBal;

@@ -16,6 +16,7 @@ import { Customer, CustomerPayment, Lorry, Order, User } from '../types';
 import { CustomerService } from '../services/api';
 import { OfflineSyncService } from '../services/offlineSync';
 import { useCurrency } from '../context/CurrencyContext';
+import { localDateStr } from '../utils/dates';
 
 interface RepDirectCollectionModalProps {
   isOpen: boolean;
@@ -45,7 +46,7 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
   const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'CHEQUE' | 'BANK_TRANSFER'>('CASH');
   const [chequeNumber, setChequeNumber] = useState<string>('');
   const [bankName, setBankName] = useState<string>('');
-  const [chequeDate, setChequeDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [chequeDate, setChequeDate] = useState<string>(() => localDateStr());
   const [notes, setNotes] = useState<string>('');
   const [unpaidBills, setUnpaidBills] = useState<Order[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -57,7 +58,7 @@ export const RepDirectCollectionModal: React.FC<RepDirectCollectionModalProps> =
       setPaymentMethod('CASH');
       setChequeNumber('');
       setBankName('');
-      setChequeDate(new Date().toISOString().split('T')[0]);
+      setChequeDate(localDateStr());
       setNotes('');
 
       if (customer) {

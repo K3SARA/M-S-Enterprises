@@ -27,6 +27,7 @@ import {
 import { MapService, CustomerService, RouteService } from '../services/api';
 import { MapFleetData, MapFleetLorry, MapFleetCustomer, Route as RouteType, LorryLocationHistory, RouteOptimizationResult } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
+import { localDateStr } from '../utils/dates';
 
 // Default map center (Sri Lanka - Himbutana, Angoda region where M&S Enterprises is located)
 const DEFAULT_CENTER: [number, number] = [6.9271, 79.9298];
@@ -70,7 +71,7 @@ export const MapView: React.FC<MapViewProps> = ({
   const [activeTrailLorryId, setActiveTrailLorryId] = useState<string | null>(null);
   const [trailLoading, setTrailLoading] = useState<boolean>(false);
   const [trailLogs, setTrailLogs] = useState<LorryLocationHistory[]>([]);
-  const [trailDate, setTrailDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [trailDate, setTrailDate] = useState<string>(() => localDateStr());
 
   // Layer Toggles
   const [showLorries, setShowLorries] = useState<boolean>(true);

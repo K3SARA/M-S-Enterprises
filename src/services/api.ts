@@ -49,6 +49,7 @@ import {
 
 import { Capacitor } from '@capacitor/core';
 import { getAuthToken, clearAuthSession, AUTH_EXPIRED_EVENT } from './authSession';
+import { localDateStr } from '../utils/dates';
 
 export const DEFAULT_MOBILE_SERVER_URL = 'http://192.168.201.15:4812';
 
@@ -543,7 +544,7 @@ export const BackupService = {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      const dateStr = new Date().toISOString().slice(0, 10);
+      const dateStr = localDateStr();
       a.download = `distributor_pro_backup_${dateStr}.json`;
       document.body.appendChild(a);
       a.click();
