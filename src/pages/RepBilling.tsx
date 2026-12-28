@@ -675,7 +675,7 @@ export const RepBilling: React.FC<RepBillingProps> = ({
     };
 
     pingLocation();
-    const interval = setInterval(pingLocation, 15000); // sync every 15s for live route tracking
+    const interval = setInterval(pingLocation, 30000); // every 30s for live route tracking
     return () => {
       isMounted = false;
       clearInterval(interval);

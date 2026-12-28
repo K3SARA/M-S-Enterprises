@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Banknote, Check, Loader2 } from 'lucide-react';
 import { LorryService } from '../services/api';
+import { isPageVisible } from '../utils/visibility';
 
 type ShortSheet = {
   id: string;
@@ -27,7 +28,7 @@ export const CashShortagePanel: React.FC = () => {
 
   useEffect(() => {
     load();
-    const t = setInterval(load, 60000);
+    const t = setInterval(() => { if (isPageVisible()) load(); }, 60000);
     return () => clearInterval(t);
   }, []);
 

@@ -3,6 +3,7 @@ import { AlertTriangle, Check, FileText, Loader2 } from 'lucide-react';
 import { Order } from '../types';
 import { OrderService } from '../services/api';
 import { useCurrency } from '../context/CurrencyContext';
+import { isPageVisible } from '../utils/visibility';
 
 type ReviewOrder = Order & { reviewReason?: string };
 
@@ -24,7 +25,7 @@ export const NeedsReviewPanel: React.FC<{ onViewInvoice: (order: Order) => void 
 
   useEffect(() => {
     load();
-    const t = setInterval(load, 60000);
+    const t = setInterval(() => { if (isPageVisible()) load(); }, 60000);
     return () => clearInterval(t);
   }, []);
 

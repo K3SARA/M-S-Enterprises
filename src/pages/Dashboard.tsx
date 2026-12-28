@@ -21,6 +21,8 @@ import { useCurrency } from '../context/CurrencyContext';
 import { DateRangeFilter, DatePreset } from '../components/DateRangeFilter';
 import { NeedsReviewPanel } from '../components/NeedsReviewPanel';
 import { CashShortagePanel } from '../components/CashShortagePanel';
+import { isPageVisible } from '../utils/visibility';
+import { LiveSyncService } from '../services/liveSync';
 
 interface DashboardProps {
   onNavigateToLoading: () => void;
@@ -69,12 +71,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
     fetchStats(dateRange.from, dateRange.to);
     activeRangeRef.current = dateRange;
 
-    // Periodic sync
+    // Periodic safety refresh. Live updates already reload the stats when data
+    // changes, so this only needs to run now and then, and only while visible.
     const interval = setInterval(() => {
-      fetchStats(activeRangeRef.current.from, activeRangeRef.current.to);
-    }, 12000);
+      if (isPageVisible()) fetchStats(activeRangeRef.current.from, activeRangeRef.current.to);
+    }, 60000);
     return () => clearInterval(interval);
   }, [dateRange]);
+
+  // Reload as soon as a bill, payment or stock change is saved anywhere
+  // (live updates also catch up when the tab is opened again).
+  useEffect(() => {
+    return LiveSyncService.subscribe(() => {
+      fetchStats(activeRangeRef.current.from, activeRangeRef.current.to);
+    });
+  }, []);
 
   const handleDateRangeChange = (range: { from: string; to: string; preset: DatePreset }) => {
     setDatePreset(range.preset);

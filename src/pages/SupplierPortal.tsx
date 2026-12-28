@@ -26,6 +26,7 @@ import { EnterpriseSupplierService, SupplierPortalDashboardData, ProductService 
 import { User, Supplier } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
 import { DistributorPerformance } from './DistributorPerformance';
+import { isPageVisible } from '../utils/visibility';
 
 interface SupplierPortalProps {
   user: User;
@@ -118,7 +119,9 @@ export const SupplierPortal: React.FC<SupplierPortalProps> = ({ user, onLogout }
 
   useEffect(() => {
     loadData();
-    const interval = setInterval(() => loadData(selectedSupplierId || undefined), 30000);
+    const interval = setInterval(() => {
+      if (isPageVisible()) loadData(selectedSupplierId || undefined);
+    }, 30000);
     return () => clearInterval(interval);
   }, [selectedSupplierId]);
 

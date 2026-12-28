@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import * as path from 'path';
 import * as fs from 'fs';
 import { prisma } from './prisma';
@@ -33,6 +34,14 @@ const PORT = process.env.PORT || 4812;
 const HOST = process.env.HOST || '0.0.0.0';
 
 app.use(cors({ origin: '*' }));
+// Gzip responses: smaller pages and data on the rep's mobile connection, and less
+// network traffic on the host. The live-update stream must never be buffered.
+app.use(compression({
+  filter: (req, res) => {
+    if (req.path === '/api/events/stream') return false;
+    return compression.filter(req, res);
+  }
+}));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -4195,6 +4204,23 @@ app.put('/api/lorries/:id', async (req: Request, res: Response) => {
 // 2.1 REAL-TIME DRIVER GPS LOCATION TRACKING & FLEET MAP
 // ========================================================
 
+// Trail points: skip near-identical points from a parked lorry, and delete old ones.
+const TRAIL_MIN_MOVE_METERS = 20;
+const TRAIL_HEARTBEAT_MS = 5 * 60 * 1000;
+const TRAIL_KEEP_DAYS = Math.max(7, Number(process.env.GPS_HISTORY_DAYS) || 90);
+const lastTrailPoint = new Map<string, { lat: number; lng: number; at: number }>();
+
+async function pruneOldTrailPoints() {
+  try {
+    const cutoff = new Date(Date.now() - TRAIL_KEEP_DAYS * 24 * 60 * 60 * 1000);
+    const { count } = await prisma.lorryLocationHistory.deleteMany({ where: { recordedAt: { lt: cutoff } } });
+    if (count > 0) console.log(`[GPS] Deleted ${count} trail points older than ${TRAIL_KEEP_DAYS} days.`);
+  } catch (err) {
+    console.warn('[GPS] Could not delete old trail points:', err);
+  }
+}
+setInterval(pruneOldTrailPoints, 24 * 60 * 60 * 1000);
+
 // Real-time GPS location update from driver/rep handheld mobile device
 app.post('/api/lorries/:id/location', async (req: Request, res: Response) => {
   try {
@@ -4239,19 +4265,27 @@ app.post('/api/lorries/:id/location', async (req: Request, res: Response) => {
       include: { route: true }
     });
 
-    // 2. Append breadcrumb to historical location log
-    await prisma.lorryLocationHistory.create({
-      data: {
-        lorryId: id,
-        userId: userId || null,
-        latitude: lat,
-        longitude: lng,
-        speed: speed !== undefined && speed !== null && !isNaN(parseFloat(speed)) ? parseFloat(speed) : null,
-        heading: heading !== undefined && heading !== null && !isNaN(parseFloat(heading)) ? parseFloat(heading) : null,
-        battery: battery !== undefined && battery !== null && !isNaN(parseFloat(battery)) ? parseFloat(battery) : null,
-        recordedAt: now
-      }
-    });
+    // 2. Append breadcrumb to historical location log. A parked lorry sends the
+    // same spot over and over, so only keep a point when it has moved, or as a
+    // heartbeat every few minutes. That keeps the table (and the bill) small.
+    const lastSaved = lastTrailPoint.get(id);
+    const movedMeters = lastSaved ? calculateDistanceKm(lat, lng, lastSaved.lat, lastSaved.lng) * 1000 : Infinity;
+    const sinceLastMs = lastSaved ? now.getTime() - lastSaved.at : Infinity;
+    if (movedMeters >= TRAIL_MIN_MOVE_METERS || sinceLastMs >= TRAIL_HEARTBEAT_MS) {
+      await prisma.lorryLocationHistory.create({
+        data: {
+          lorryId: id,
+          userId: userId || null,
+          latitude: lat,
+          longitude: lng,
+          speed: speed !== undefined && speed !== null && !isNaN(parseFloat(speed)) ? parseFloat(speed) : null,
+          heading: heading !== undefined && heading !== null && !isNaN(parseFloat(heading)) ? parseFloat(heading) : null,
+          battery: battery !== undefined && battery !== null && !isNaN(parseFloat(battery)) ? parseFloat(battery) : null,
+          recordedAt: now
+        }
+      });
+      lastTrailPoint.set(id, { lat, lng, at: now.getTime() });
+    }
 
     // 3. Automatic Geofence Store Visit Verification (50-75m radius)
     let autoVisitedShop: string | null = null;
@@ -4356,7 +4390,7 @@ app.get('/api/lorries/:id/trail', async (req: Request, res: Response) => {
         }
       },
       orderBy: { recordedAt: 'asc' },
-      take: 1000 // safe guard
+      take: 5000 // safe guard (a full day at one point per 30s is under 3,000)
     });
 
     return res.json(trail);
@@ -12562,7 +12596,17 @@ app.get('/api/bank/summary', async (_req: Request, res: Response) => {
 const distPath = path.join(__dirname, '../dist');
 if (fs.existsSync(distPath)) {
   console.log(`[Express] Serving static web bundle from ${distPath}`);
-  app.use(express.static(distPath));
+  // Built JS/CSS files have a content hash in their names, so the browser can keep
+  // them. index.html must always be fresh so a new release is picked up.
+  app.use(express.static(distPath, {
+    setHeaders: (res, filePath) => {
+      if (/[\\/]assets[\\/]/.test(filePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    }
+  }));
 
   // SPA fallback. API paths must be passed on: some /api routes are registered
   // below this point, and without next() those requests would hang forever.
@@ -12886,5 +12930,6 @@ ensureSavedCostColumns().then(() => loadSettingsFromDatabase()).finally(() => {
     await seedIfEmpty();
     await syncFleetAndRepsToEmployees();
     await fillMissingSavedCosts();
+    await pruneOldTrailPoints();
   });
 });

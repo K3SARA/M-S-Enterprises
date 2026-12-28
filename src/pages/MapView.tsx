@@ -28,6 +28,7 @@ import { MapService, CustomerService, RouteService } from '../services/api';
 import { MapFleetData, MapFleetLorry, MapFleetCustomer, Route as RouteType, LorryLocationHistory, RouteOptimizationResult } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
 import { localDateStr } from '../utils/dates';
+import { isPageVisible } from '../utils/visibility';
 
 // Default map center (Sri Lanka - Himbutana, Angoda region where M&S Enterprises is located)
 const DEFAULT_CENTER: [number, number] = [6.9271, 79.9298];
@@ -119,7 +120,7 @@ export const MapView: React.FC<MapViewProps> = ({
   useEffect(() => {
     if (!autoRefresh) return;
     const interval = setInterval(() => {
-      loadFleetData(true);
+      if (isPageVisible()) loadFleetData(true);
     }, 15000);
     return () => clearInterval(interval);
   }, [autoRefresh, loadFleetData]);

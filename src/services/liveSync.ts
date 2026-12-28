@@ -31,6 +31,7 @@ export const LiveSyncService = {
     let eventSource: EventSource | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let hiddenCloseTimer: ReturnType<typeof setTimeout> | null = null;
     let isDisposed = false;
 
     const triggerUpdate = (ev: LiveSyncEvent) => {
@@ -121,18 +122,35 @@ export const LiveSyncService = {
       }
     };
 
+    // Close the stream when the page has been hidden for a while (tab in the
+    // background, phone locked, browser left open overnight). An open stream
+    // keeps the server busy, so the host can never put it to sleep. When the page
+    // is shown again we reconnect and catch up on anything that changed.
+    const HIDDEN_CLOSE_MS = 2 * 60 * 1000;
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
+        if (hiddenCloseTimer) {
+          clearTimeout(hiddenCloseTimer);
+          hiddenCloseTimer = null;
+        }
         checkVersionAndSync();
         if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
           connectStream();
         }
+      } else if (!hiddenCloseTimer) {
+        hiddenCloseTimer = setTimeout(() => {
+          hiddenCloseTimer = null;
+          if (document.visibilityState !== 'visible' && eventSource) {
+            eventSource.close();
+            eventSource = null;
+          }
+        }, HIDDEN_CLOSE_MS);
       }
     };
 
     const handleOnline = () => {
       checkVersionAndSync();
-      connectStream();
+      if (document.visibilityState === 'visible') connectStream();
     };
 
     connectStream();
@@ -149,6 +167,7 @@ export const LiveSyncService = {
     return () => {
       isDisposed = true;
       if (debounceTimer) clearTimeout(debounceTimer);
+      if (hiddenCloseTimer) clearTimeout(hiddenCloseTimer);
       if (pollTimer) clearInterval(pollTimer);
       if (eventSource) {
         eventSource.close();
