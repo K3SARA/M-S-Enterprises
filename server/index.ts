@@ -3005,7 +3005,8 @@ app.post('/api/products/bulk-import', async (req: Request, res: Response) => {
           createdCount++;
         }
       }
-    });
+    // A long product list takes more than the default 5 seconds on a hosted database
+    }, { timeout: 5 * 60 * 1000, maxWait: 30 * 1000 });
 
     res.json({
       success: true,
@@ -3216,6 +3217,14 @@ app.post('/api/suppliers/:id/payments', oneAtATime(req => `supplier:${req.params
     }
 
     const supplier = await prisma.supplier.findUniqueOrThrow({ where: { id } });
+    // The same payment sent twice (double click, slow network) is recorded once
+    const repeat = await prisma.supplierPayment.findFirst({
+      where: { supplierId: id, amount: payAmount, createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } },
+      orderBy: { createdAt: 'desc' }
+    });
+    if (repeat) {
+      return res.status(400).json({ error: `This looks like a repeat of payment ${repeat.paymentNumber} (Rs. ${payAmount.toFixed(2)}), saved a moment ago. Nothing was added. If it really is a second payment, wait 2 minutes and try again.` });
+    }
     const owed = round2(supplier.outstandingBalance || 0);
     if (payAmount > owed + 0.009) {
       return res.status(400).json({ error: `That is more than you owe ${supplier.name} (Rs. ${owed.toFixed(2)}).` });
@@ -3496,7 +3505,9 @@ app.post('/api/purchase-orders', oneAtATime(req => `supplier:${req.body?.supplie
           data: {
             currentStock: { increment: item.quantity },
             freeStock: { increment: item.freeQuantity },
-            costPrice: item.costPrice,
+            // Only bought units set the cost. A free-only line (or a cost of 0) must not make
+            // the product look free, or every later sale would show its full price as profit.
+            costPrice: item.quantity > 0 && item.costPrice > 0 ? item.costPrice : undefined,
             supplierId: supplier.id
           }
         });
@@ -5640,6 +5651,13 @@ app.post('/api/lorries/:id/bills', oneAtATime(req => `customer:${req.body?.custo
               customerId,
               amount: applyAmt,
               paymentMethod: prevMethod,
+              // Paid with the same cheque as this bill: keep its details, so it can be found,
+              // deposited and (if it bounces) reversed together with the bill's cheque
+              ...(prevMethod === 'CHEQUE' ? {
+                chequeNumber: chequeNumber?.trim() || `CHQ-${orderNumber}`,
+                bankName: bankName?.trim() || null,
+                chequeDate: chequeDate ? new Date(chequeDate) : null
+              } : {}),
               notes: `Cleared Previous Bill ${targetOrder.orderNumber} during Delivery ${orderNumber}`,
               collectedBy: lorry.driverName || 'Driver',
               lorryId
@@ -8087,6 +8105,12 @@ app.post('/api/orders', oneAtATime(req => `customer:${req.body?.customerId || 'w
               customerId: customer.id,
               amount: applyAmt,
               paymentMethod: prevBill.paymentMethod || 'CASH',
+              // Paid with the same cheque as this bill: keep its details (see the lorry bill route)
+              ...((prevBill.paymentMethod || 'CASH') === 'CHEQUE' ? {
+                chequeNumber: chequeNumber?.trim() || `CHQ-${orderNumber}`,
+                bankName: bankName?.trim() || null,
+                chequeDate: chequeDate ? new Date(chequeDate) : null
+              } : {}),
               notes: `Cleared Previous Bill ${targetOrder.orderNumber} at Sales Counter`,
               collectedBy: 'Warehouse Counter'
             }
@@ -10480,7 +10504,7 @@ app.get('/api/expenses/:id', async (req: Request, res: Response) => {
 });
 
 // Record a new Expense
-app.post('/api/expenses', async (req: Request, res: Response) => {
+app.post('/api/expenses', oneAtATime(() => 'expense-new'), async (req: Request, res: Response) => {
   try {
     const {
       category,
@@ -10497,6 +10521,17 @@ app.post('/api/expenses', async (req: Request, res: Response) => {
 
     if (!category || !title || amount === undefined || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0) {
       return res.status(400).json({ error: 'Valid category, title, and positive amount are required.' });
+    }
+
+    // The same expense sent twice (double click) is saved once
+    const repeatExpense = await prisma.expense.findFirst({
+      where: {
+        title: String(title).trim(), amount: parseFloat(amount), lorryId: lorryId || null,
+        createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) }
+      }
+    });
+    if (repeatExpense) {
+      return res.status(400).json({ error: `This looks like a repeat of expense ${repeatExpense.expenseNumber}, saved a moment ago. Nothing was added. If it really is a second one, wait 2 minutes and try again.` });
     }
 
     const expenseDate = date ? new Date(date) : new Date();
@@ -11680,7 +11715,7 @@ app.get('/api/hr/advances', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/hr/advances', async (req: Request, res: Response) => {
+app.post('/api/hr/advances', oneAtATime(req => `advance:${req.body?.employeeId}`), async (req: Request, res: Response) => {
   try {
     const { employeeId, amount, date, reason, paymentMethod, notes, syncToExpense = true } = req.body;
 
@@ -11690,6 +11725,15 @@ app.post('/api/hr/advances', async (req: Request, res: Response) => {
     }
 
     const employee = await prisma.employee.findUniqueOrThrow({ where: { id: employeeId } });
+
+    // The same advance sent twice (double click) is recorded once; otherwise it would be taken
+    // off the salary twice
+    const repeatAdvance = await prisma.salaryAdvance.findFirst({
+      where: { employeeId, amount: advAmount, createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } }
+    });
+    if (repeatAdvance) {
+      return res.status(400).json({ error: `This looks like a repeat of advance ${repeatAdvance.advanceNumber} for ${employee.fullName}, saved a moment ago. Nothing was added. If it really is a second advance, wait 2 minutes and try again.` });
+    }
 
     const todayStr = businessDateStr();
     const advanceNumber = await nextSequenceNumber(prisma, 'salaryAdvance', 'advanceNumber', `ADV-${todayStr}-`, 4);
@@ -12377,7 +12421,7 @@ app.get('/api/bank/transactions', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/bank/transactions', async (req: Request, res: Response) => {
+app.post('/api/bank/transactions', oneAtATime(req => `bank:${req.body?.accountId}`), async (req: Request, res: Response) => {
   try {
     const { accountId, type, amount, category, description, reference, transactedAt, transferToAccountId, relatedOrderId, relatedSupplierId, relatedEmployeeId } = req.body;
     if (!accountId || !type || !amount || !description) {
@@ -12391,6 +12435,14 @@ app.post('/api/bank/transactions', async (req: Request, res: Response) => {
 
     const isCredit = ['DEPOSIT', 'TRANSFER_IN'].includes(type);
     const when = transactedAt ? new Date(transactedAt) : new Date();
+
+    // The same entry sent twice (double click) is saved once
+    const repeatTxn = await prisma.bankTransaction.findFirst({
+      where: { accountId, type, amount: amt, description, createdAt: { gte: new Date(Date.now() - 2 * 60 * 1000) } }
+    });
+    if (repeatTxn) {
+      return res.status(400).json({ error: 'This looks like a repeat of an entry saved a moment ago. Nothing was added. If it really is a second one, wait 2 minutes and try again.' });
+    }
 
     // Both sides of a transfer are saved together, or neither is
     const txn = await prisma.$transaction(async (tx) => {
