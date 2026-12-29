@@ -9,7 +9,9 @@ import {
   Smartphone,
   Settings,
   Ban,
-  AlertTriangle
+  AlertTriangle,
+  Pencil,
+  Trash2
 } from 'lucide-react';
 import { Order, SystemSettings } from '../types';
 import { useCurrency } from '../context/CurrencyContext';
@@ -21,13 +23,18 @@ import {
   getLastUsedPrinter
 } from '../utils/bluetoothPrinter';
 import { BluetoothPrinterModal } from './BluetoothPrinterModal';
+import { BillEditModal } from './BillEditModal';
+
+// Pages that list bills reload when one is edited, cancelled or deleted here
+export const BILLS_CHANGED_EVENT = 'ms:bills-changed';
+const announceBillsChanged = () => window.dispatchEvent(new Event(BILLS_CHANGED_EVENT));
 import { Capacitor } from '@capacitor/core';
 
 interface InvoiceModalProps {
   order: Order | null;
   onClose: () => void;
   defaultFormat?: '80mm' | 'a4';
-  /** Admins can cancel a bill from here */
+  /** Admins can edit, cancel and delete a bill from here */
   canCancel?: boolean;
   onCancelled?: (order: Order) => void;
 }
@@ -53,12 +60,22 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [cancelReason, setCancelReason] = useState<string>('');
   const [cancelling, setCancelling] = useState<boolean>(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
+  const [deleting, setDeleting] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [editingOrder, setEditingOrder] = useState<Order | null>(null);
+  const [openingEditor, setOpeningEditor] = useState<boolean>(false);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setLoadedOrder(order);
     setShowCancelConfirm(false);
     setCancelReason('');
     setCancelError(null);
+    setShowDeleteConfirm(false);
+    setDeleteError(null);
+    setEditingOrder(null);
+    setEditNotice(null);
     if (order) {
       SettingsService.get()
         .then((s) => setCompanySettings(s))
@@ -96,10 +113,41 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       setLoadedOrder(cancelled);
       setShowCancelConfirm(false);
       onCancelled?.(cancelled);
+      announceBillsChanged();
     } catch (err: any) {
       setCancelError(err?.response?.data?.error || err?.message || 'Could not cancel this bill.');
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!activeOrder?.id) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await OrderService.remove(activeOrder.id);
+      announceBillsChanged();
+      onClose();
+    } catch (err: any) {
+      setDeleteError(err?.response?.data?.error || err?.message || 'Could not delete this bill.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  // Always edit the latest copy of the bill, with the receipts that paid it
+  const openEditor = async () => {
+    if (!activeOrder?.id) return;
+    setOpeningEditor(true);
+    setShowCancelConfirm(false);
+    setShowDeleteConfirm(false);
+    try {
+      setEditingOrder(await OrderService.getById(activeOrder.id));
+    } catch (err: any) {
+      setEditNotice(err?.response?.data?.error || 'Could not open this bill for editing.');
+    } finally {
+      setOpeningEditor(false);
     }
   };
 
@@ -252,18 +300,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <span>Print {format === '80mm' ? '80mm' : 'Bill'}</span>
             </button>
 
-            {canCancel && activeOrder.id && activeOrder.status !== 'CANCELLED' && (
-              <button
-                type="button"
-                onClick={() => { setShowCancelConfirm(true); setCancelError(null); }}
-                className="px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
-                title="Cancel this bill and reverse its stock and balances"
-              >
-                <Ban className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Cancel bill</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={onClose}
@@ -278,6 +314,96 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           <div className="px-4 py-2 text-xs font-bold flex items-center gap-2 border-b bg-rose-50 text-rose-800 border-rose-200 print:hidden">
             <Ban className="w-4 h-4 shrink-0" />
             <span>This bill is cancelled. Its stock and balances have been reversed.</span>
+          </div>
+        )}
+
+        {/* Admin actions on a saved bill */}
+        {canCancel && activeOrder.id && (
+          <div className="px-3 sm:px-5 py-2 border-b border-slate-100 flex flex-wrap items-center justify-end gap-1.5 bg-white print:hidden shrink-0">
+            {canCancel && activeOrder.id && activeOrder.status !== 'CANCELLED' && (
+              <button
+                type="button"
+                onClick={openEditor}
+                disabled={openingEditor}
+                className="px-2.5 py-1.5 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                title="Change this bill's items, prices, discount or cash paid"
+              >
+                {openingEditor ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pencil className="w-3.5 h-3.5" />}
+                <span>Edit bill</span>
+              </button>
+            )}
+
+            {canCancel && activeOrder.id && (
+              <button
+                type="button"
+                onClick={() => { setShowDeleteConfirm(true); setShowCancelConfirm(false); setDeleteError(null); }}
+                className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                title="Delete this bill and put back its stock and amounts"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete bill</span>
+              </button>
+            )}
+
+            {canCancel && activeOrder.id && activeOrder.status !== 'CANCELLED' && (
+              <button
+                type="button"
+                onClick={() => { setShowCancelConfirm(true); setShowDeleteConfirm(false); setCancelError(null); }}
+                className="px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                title="Cancel this bill and reverse its stock and balances"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Cancel bill</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {editNotice && (
+          <div className="px-4 py-2 text-xs font-bold flex items-center gap-2 border-b bg-emerald-50 text-emerald-800 border-emerald-200 print:hidden">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{editNotice}</span>
+          </div>
+        )}
+
+        {showDeleteConfirm && (
+          <div className="px-4 py-3 border-b bg-rose-50 border-rose-200 print:hidden space-y-2" role="alertdialog" aria-label="Delete bill">
+            <div className="flex items-start gap-2 text-xs text-rose-900">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-sm font-bold">Are you sure you want to delete bill {activeOrder.orderNumber}?</p>
+                {activeOrder.status === 'CANCELLED' ? (
+                  <p>This bill is already cancelled, so its stock and amounts were reversed then. Deleting removes it from the list.</p>
+                ) : (
+                  <p>
+                    All its items go back to stock ({activeOrder.lorryId ? 'to the lorry if its day sheet is still open, otherwise to the warehouse' : 'to the warehouse'}),
+                    and all its amounts are reversed: the customer's balance, return credit and bottle count{activeOrder.lorryId ? ", and the lorry's day-end figures" : ''}.
+                    {(activeOrder.paidAmount || 0) > 0 ? ' Payments taken on this bill are removed too, including any receipt made only for this bill.' : ''}
+                    {' '}This cannot be undone.
+                  </p>
+                )}
+              </div>
+            </div>
+            {deleteError && <div className="text-xs font-semibold text-rose-700">{deleteError}</div>}
+            <div className="flex items-center gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirm(false)}
+                disabled={deleting}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-white border border-slate-200 cursor-pointer"
+              >
+                No, keep it
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={deleting}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {deleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Yes, delete bill
+              </button>
+            </div>
           </div>
         )}
 
@@ -972,6 +1098,19 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           setTimeout(() => setBtSuccess(false), 3000);
         }}
       />
+
+      {editingOrder && (
+        <BillEditModal
+          order={editingOrder}
+          onClose={() => setEditingOrder(null)}
+          onSaved={(saved) => {
+            setLoadedOrder(saved);
+            setEditingOrder(null);
+            setEditNotice(`Bill ${saved.orderNumber} updated. New total ${formatMoney(saved.netTotal)}.`);
+            announceBillsChanged();
+          }}
+        />
+      )}
     </div>
   );
 };

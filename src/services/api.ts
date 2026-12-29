@@ -328,6 +328,17 @@ export const OrderService = {
   }) => api.post<Order>('/orders', payload).then(r => r.data),
   updateStatus: (id: string, status: string, reason?: string) =>
     api.patch<Order>(`/orders/${id}/status`, { status, reason }).then(r => r.data),
+  /** Admin: change a saved bill's lines, discount, cash paid or paper bill number */
+  update: (id: string, payload: {
+    items: { productId: string; quantity: number; freeQuantity?: number; unitPrice: number; discountAmount?: number }[];
+    billDiscountAmount?: number;
+    cashPaid?: number;
+    paperBillNumber?: string;
+    reason?: string;
+  }) => api.put<Order>(`/orders/${id}`, payload).then(r => r.data),
+  /** Admin: delete a bill and undo its stock and amounts */
+  remove: (id: string) =>
+    api.delete<{ deleted: boolean; orderNumber: string; voidedReceipts: string[]; message: string }>(`/orders/${id}`).then(r => r.data),
   /** Offline bills saved despite a problem, waiting for an admin to check them */
   getNeedsReview: () =>
     api.get<(Order & { reviewReason?: string })[]>('/orders/needs-review').then(r => r.data),

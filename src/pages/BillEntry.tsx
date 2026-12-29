@@ -31,6 +31,7 @@ import { AdminPasscodeModal } from '../components/AdminPasscodeModal';
 import { resolveTierUnitPrice } from '../utils/pricing';
 import { EmptyBottleBar, EmptyBottleState } from '../components/EmptyBottleBar';
 import { localDateStr } from '../utils/dates';
+import { BILLS_CHANGED_EVENT } from '../components/InvoiceModal';
 
 interface BillItemRow {
   productId: string;
@@ -233,6 +234,13 @@ export const BillEntry: React.FC<BillEntryProps> = ({ onViewInvoice }) => {
 
   useEffect(() => {
     loadData();
+  }, []);
+
+  // A bill edited or deleted in the bill viewer: show the new list
+  useEffect(() => {
+    const reload = () => { loadData(); };
+    window.addEventListener(BILLS_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(BILLS_CHANGED_EVENT, reload);
   }, []);
 
   const loadData = async () => {

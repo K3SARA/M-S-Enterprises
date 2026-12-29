@@ -7121,6 +7121,56 @@ app.get('/api/customers/:id/payments', async (req: Request, res: Response) => {
   }
 });
 
+// Void a customer payment receipt: take it off every bill it paid, add the amount back to
+// what the customer owes, take its cash off an open lorry day sheet, and delete it.
+async function voidCustomerPaymentTx(tx: any, payment: any) {
+  // A bounced cheque has already been taken off its bills and added back to what the
+  // customer owes. Voiding it must not do that a second time.
+  const alreadyReversed = payment.chequeStatus === 'BOUNCED';
+  // Revert allocations from orders
+  for (const alloc of payment.allocations) {
+    const order = await tx.order.findUnique({ where: { id: alloc.orderId } });
+    if (order && !alreadyReversed) {
+      const newPaid = round2(Math.max(0, (order.paidAmount || 0) - alloc.amount));
+      const state = billPaymentState(order.netTotal, newPaid);
+
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          paidAmount: newPaid,
+          balanceAmount: state.balance,
+          cashReceived: newPaid,
+          paymentStatus: state.status
+        }
+      });
+    }
+    await tx.billPaymentAllocation.delete({ where: { id: alloc.id } });
+  }
+
+  if (!alreadyReversed) {
+    await tx.customer.update({
+      where: { id: payment.customerId },
+      data: {
+        outstandingBalance: { increment: payment.amount }
+      }
+    });
+  }
+
+  // Take the cash off the lorry's day-end figure again, if that day is still open
+  const sheetMatch = (payment.reference || '').match(new RegExp(`${DAY_CASH_TAG}([\\w-]+)`));
+  if (sheetMatch) {
+    const sheet = await tx.lorryLoading.findUnique({ where: { id: sheetMatch[1] } });
+    if (sheet && ['LOADED', 'IN_TRANSIT'].includes(sheet.status)) {
+      await tx.lorryLoading.update({
+        where: { id: sheet.id },
+        data: { cashCollected: round2(Math.max(0, (sheet.cashCollected || 0) - payment.amount)) }
+      });
+    }
+  }
+
+  await tx.customerPayment.delete({ where: { id: payment.id } });
+}
+
 // Void / Delete customer payment (restores credit balance and reverses allocations)
 app.delete('/api/customer-payments/:id', oneAtATime(req => `cheque:${req.params.id}`), async (req: Request, res: Response) => {
   try {
@@ -7130,55 +7180,8 @@ app.delete('/api/customer-payments/:id', oneAtATime(req => `cheque:${req.params.
       include: { allocations: true }
     });
 
-    // A bounced cheque has already been taken off its bills and added back to what the
-    // customer owes. Voiding it must not do that a second time.
-    const alreadyReversed = (payment as any).chequeStatus === 'BOUNCED';
-
     await prisma.$transaction(async (tx) => {
-      // Revert allocations from orders
-      for (const alloc of payment.allocations) {
-        const order = await tx.order.findUnique({ where: { id: alloc.orderId } });
-        if (order && !alreadyReversed) {
-          const newPaid = round2(Math.max(0, (order.paidAmount || 0) - alloc.amount));
-          const state = billPaymentState(order.netTotal, newPaid);
-
-          await tx.order.update({
-            where: { id: order.id },
-            data: {
-              paidAmount: newPaid,
-              balanceAmount: state.balance,
-              cashReceived: newPaid,
-              paymentStatus: state.status
-            }
-          });
-        }
-        await tx.billPaymentAllocation.delete({ where: { id: alloc.id } });
-      }
-
-      if (!alreadyReversed) {
-        await tx.customer.update({
-          where: { id: payment.customerId },
-          data: {
-            outstandingBalance: { increment: payment.amount }
-          }
-        });
-      }
-
-      // Take the cash off the lorry's day-end figure again, if that day is still open
-      const sheetMatch = (payment.reference || '').match(new RegExp(`${DAY_CASH_TAG}([\\w-]+)`));
-      if (sheetMatch) {
-        const sheet = await tx.lorryLoading.findUnique({ where: { id: sheetMatch[1] } });
-        if (sheet && ['LOADED', 'IN_TRANSIT'].includes(sheet.status)) {
-          await tx.lorryLoading.update({
-            where: { id: sheet.id },
-            data: { cashCollected: round2(Math.max(0, (sheet.cashCollected || 0) - payment.amount)) }
-          });
-        }
-      }
-
-      await tx.customerPayment.delete({
-        where: { id }
-      });
+      await voidCustomerPaymentTx(tx, payment);
     });
 
     res.json({
@@ -7614,7 +7617,9 @@ app.get('/api/orders/:id', async (req: Request, res: Response) => {
         lorry: true,
         route: true,
         items: { include: { product: true } },
-        returns: { include: { product: true } }
+        returns: { include: { product: true } },
+        // Receipts that paid this bill (the bill editor needs to know what is already paid)
+        allocations: { include: { payment: { select: { id: true, receiptNumber: true, paymentMethod: true, chequeStatus: true, amount: true } } } }
       }
     });
     res.json(order);
@@ -8253,6 +8258,191 @@ app.post('/api/orders', oneAtATime(req => `customer:${req.body?.customerId || 'w
   }
 });
 
+// Undo everything a saved bill did: sold stock goes back (to the lorry if its day sheet is
+// still open, otherwise to the warehouse), the lorry's day-sheet figures, customer returns,
+// the customer's balance and return credit, the bottle count and linked pre-orders.
+// Receipts recorded against the bill must already be voided. Used by cancel and delete.
+async function reverseBillTx(tx: any, existing: any, actorId: string | null, verb: 'cancelled' | 'deleted') {
+  const isWalkIn = existing.customer.code === 'WALK-IN';
+  const ref = existing.orderNumber;
+
+  // 1. Sold goods go back where they came from
+  let activeLoading: any = null;
+  if (existing.lorryId) {
+    activeLoading = await tx.lorryLoading.findFirst({
+      where: {
+        lorryId: existing.lorryId,
+        status: { in: ['LOADED', 'IN_TRANSIT'] },
+        date: { lte: existing.createdAt }
+      },
+      orderBy: { date: 'desc' },
+      include: { items: true }
+    });
+  }
+  // A lorry bill whose day sheet is already settled: the lorry's stock was counted back
+  // into the warehouse at settlement, so the goods are returned to the warehouse.
+  const backToLorry = Boolean(existing.lorryId && activeLoading);
+
+  for (const item of existing.items) {
+    const qty = item.quantity || 0;
+    const freeQty = item.freeQuantity || 0;
+    if (qty + freeQty <= 0) continue;
+
+    if (backToLorry) {
+      await tx.lorryStock.upsert({
+        where: { lorryId_productId: { lorryId: existing.lorryId!, productId: item.productId } },
+        update: { quantity: { increment: qty }, freeQuantity: { increment: freeQty } },
+        create: { lorryId: existing.lorryId!, productId: item.productId, quantity: qty, freeQuantity: freeQty }
+      });
+      const loadingItem = activeLoading.items.find((li: any) => li.productId === item.productId);
+      if (loadingItem) {
+        await tx.lorryLoadingItem.update({
+          where: { id: loadingItem.id },
+          data: {
+            soldQty: Math.max(0, (loadingItem.soldQty || 0) - qty),
+            freeQty: Math.max(0, (loadingItem.freeQty || 0) - freeQty)
+          }
+        });
+        loadingItem.soldQty = Math.max(0, (loadingItem.soldQty || 0) - qty);
+        loadingItem.freeQty = Math.max(0, (loadingItem.freeQty || 0) - freeQty);
+      }
+    } else {
+      await tx.product.update({
+        where: { id: item.productId },
+        data: {
+          currentStock: qty > 0 ? { increment: qty } : undefined,
+          freeStock: freeQty > 0 ? { increment: freeQty } : undefined
+        }
+      });
+    }
+
+    if (!backToLorry) {
+      if (qty > 0) {
+        await tx.stockMovement.create({
+          data: {
+            productId: item.productId,
+            type: 'RETURN',
+            quantity: qty,
+            isFreeIssue: false,
+            referenceId: ref,
+            notes: `Bill ${ref} ${verb}; sold stock returned to warehouse`
+          }
+        });
+      }
+      if (freeQty > 0) {
+        await tx.stockMovement.create({
+          data: {
+            productId: item.productId,
+            type: 'RETURN',
+            quantity: freeQty,
+            isFreeIssue: true,
+            referenceId: ref,
+            notes: `Bill ${ref} ${verb}; free issue stock returned to warehouse`
+          }
+        });
+      }
+    }
+  }
+
+  // 2. Lorry day-sheet figures, so the day-end cash and stock reconcile
+  if (backToLorry) {
+    const cashPart = existing.paymentMethod === 'CHEQUE' ? 0 : (existing.paidAmount || 0);
+    await tx.lorryLoading.update({
+      where: { id: activeLoading.id },
+      data: {
+        totalSoldItems: Math.max(0, (activeLoading.totalSoldItems || 0) - existing.items.reduce((a: number, b: any) => a + (b.quantity || 0), 0)),
+        totalFreeItems: Math.max(0, (activeLoading.totalFreeItems || 0) - existing.items.reduce((a: number, b: any) => a + (b.freeQuantity || 0), 0)),
+        totalSalesAmount: round2(Math.max(0, (activeLoading.totalSalesAmount || 0) - existing.netTotal)),
+        cashCollected: round2(Math.max(0, (activeLoading.cashCollected || 0) - cashPart)),
+        creditGiven: round2(Math.max(0, (activeLoading.creditGiven || 0) - (existing.balanceAmount || 0)))
+      }
+    });
+  }
+
+  // 3. Goods the customer returned on this bill go back off our books
+  for (const ret of existing.returns) {
+    if ((ret.quantity || 0) <= 0) continue;
+    const isResale = ret.returnType === 'RESALE';
+    if (isResale && backToLorry) {
+      // Good returns on an open trip were put on the lorry, so they come off the lorry
+      await tx.lorryStock.upsert({
+        where: { lorryId_productId: { lorryId: existing.lorryId!, productId: ret.productId } },
+        update: { quantity: { decrement: ret.quantity } },
+        create: { lorryId: existing.lorryId!, productId: ret.productId, quantity: -ret.quantity, freeQuantity: 0 }
+      });
+      continue;
+    }
+    await tx.product.update({
+      where: { id: ret.productId },
+      data: isResale
+        ? { currentStock: { decrement: ret.quantity } }
+        : { damageStock: { decrement: ret.quantity } }
+    });
+    await tx.stockMovement.create({
+      data: {
+        productId: ret.productId,
+        type: isResale ? 'RETURN' : 'DAMAGE_RETURN',
+        quantity: -ret.quantity,
+        isFreeIssue: false,
+        referenceId: ref,
+        notes: `Bill ${ref} ${verb}; customer return reversed`
+      }
+    });
+  }
+
+  // 4. Customer balance and return credit
+  if (!isWalkIn) {
+    const billGross = Math.max(0, (existing.subtotal || 0) - (existing.discountAmount || 0));
+    const surplusCredit = round2(Math.max(0, (existing.returnAmount || 0) - billGross));
+    const creditChange = round2((existing.appliedCreditAmount || 0) - surplusCredit);
+    const owed = round2(existing.balanceAmount || 0);
+    if (owed > 0 || creditChange !== 0) {
+      await tx.customer.update({
+        where: { id: existing.customerId },
+        data: {
+          outstandingBalance: owed > 0 ? { decrement: owed } : undefined,
+          returnCreditBalance: creditChange !== 0 ? { increment: creditChange } : undefined
+        }
+      });
+    }
+  }
+
+  // 5. Empty bottle balance
+  const bottleDelta =
+    (existing.deliveredBottles || 0) -
+    (existing.returnedGoodBottles || 0) -
+    (existing.damagedBottles || 0) -
+    (existing.missingBottles || 0);
+  const hadBottles =
+    (existing.deliveredBottles || 0) + (existing.returnedGoodBottles || 0) +
+    (existing.damagedBottles || 0) + (existing.missingBottles || 0) + (existing.retainedBottles || 0) > 0;
+  if (hadBottles && !isWalkIn) {
+    const newBottleBalance = Math.max(0, (existing.customer.emptyBottleBalance || 0) - bottleDelta);
+    await tx.customer.update({
+      where: { id: existing.customerId },
+      data: { emptyBottleBalance: newBottleBalance }
+    });
+    await tx.customerBottleTransaction.create({
+      data: {
+        customerId: existing.customerId,
+        orderId: existing.id,
+        lorryId: existing.lorryId,
+        userId: actorId,
+        type: 'MANUAL_ADJUSTMENT',
+        balanceAfter: newBottleBalance,
+        notes: `Bill ${ref} ${verb}; bottle movement on that bill reversed`
+      }
+    });
+  }
+
+  // 6. Pre-orders this bill fulfilled are open again
+  await tx.preOrder.updateMany({
+    where: { fulfilledOrderId: existing.id },
+    data: { status: 'PENDING', fulfilledOrderId: null, fulfilledAt: null }
+  });
+
+}
+
 // Update order status. The only real change is cancelling a bill, which is admin-only and
 // undoes everything the bill did: stock, lorry day-sheet figures, customer balance, return
 // credit, returned goods, bottle balance and linked pre-orders. A cancelled bill stays
@@ -8305,183 +8495,7 @@ app.patch('/api/orders/:id/status', async (req: Request, res: Response) => {
         throw new Error('A return-only bill cannot be cancelled, because its credit may already have paid off other bills. Enter a correcting bill instead.');
       }
 
-      const isWalkIn = existing.customer.code === 'WALK-IN';
-      const ref = existing.orderNumber;
-
-      // 1. Sold goods go back where they came from
-      let activeLoading: any = null;
-      if (existing.lorryId) {
-        activeLoading = await tx.lorryLoading.findFirst({
-          where: {
-            lorryId: existing.lorryId,
-            status: { in: ['LOADED', 'IN_TRANSIT'] },
-            date: { lte: existing.createdAt }
-          },
-          orderBy: { date: 'desc' },
-          include: { items: true }
-        });
-      }
-      // A lorry bill whose day sheet is already settled: the lorry's stock was counted back
-      // into the warehouse at settlement, so the goods are returned to the warehouse.
-      const backToLorry = Boolean(existing.lorryId && activeLoading);
-
-      for (const item of existing.items) {
-        const qty = item.quantity || 0;
-        const freeQty = item.freeQuantity || 0;
-        if (qty + freeQty <= 0) continue;
-
-        if (backToLorry) {
-          await tx.lorryStock.upsert({
-            where: { lorryId_productId: { lorryId: existing.lorryId!, productId: item.productId } },
-            update: { quantity: { increment: qty }, freeQuantity: { increment: freeQty } },
-            create: { lorryId: existing.lorryId!, productId: item.productId, quantity: qty, freeQuantity: freeQty }
-          });
-          const loadingItem = activeLoading.items.find((li: any) => li.productId === item.productId);
-          if (loadingItem) {
-            await tx.lorryLoadingItem.update({
-              where: { id: loadingItem.id },
-              data: {
-                soldQty: Math.max(0, (loadingItem.soldQty || 0) - qty),
-                freeQty: Math.max(0, (loadingItem.freeQty || 0) - freeQty)
-              }
-            });
-            loadingItem.soldQty = Math.max(0, (loadingItem.soldQty || 0) - qty);
-            loadingItem.freeQty = Math.max(0, (loadingItem.freeQty || 0) - freeQty);
-          }
-        } else {
-          await tx.product.update({
-            where: { id: item.productId },
-            data: {
-              currentStock: qty > 0 ? { increment: qty } : undefined,
-              freeStock: freeQty > 0 ? { increment: freeQty } : undefined
-            }
-          });
-        }
-
-        if (!backToLorry) {
-          if (qty > 0) {
-            await tx.stockMovement.create({
-              data: {
-                productId: item.productId,
-                type: 'RETURN',
-                quantity: qty,
-                isFreeIssue: false,
-                referenceId: ref,
-                notes: `Bill ${ref} cancelled; sold stock returned to warehouse`
-              }
-            });
-          }
-          if (freeQty > 0) {
-            await tx.stockMovement.create({
-              data: {
-                productId: item.productId,
-                type: 'RETURN',
-                quantity: freeQty,
-                isFreeIssue: true,
-                referenceId: ref,
-                notes: `Bill ${ref} cancelled; free issue stock returned to warehouse`
-              }
-            });
-          }
-        }
-      }
-
-      // 2. Lorry day-sheet figures, so the day-end cash and stock reconcile
-      if (backToLorry) {
-        const cashPart = existing.paymentMethod === 'CHEQUE' ? 0 : (existing.paidAmount || 0);
-        await tx.lorryLoading.update({
-          where: { id: activeLoading.id },
-          data: {
-            totalSoldItems: Math.max(0, (activeLoading.totalSoldItems || 0) - existing.items.reduce((a, b) => a + (b.quantity || 0), 0)),
-            totalFreeItems: Math.max(0, (activeLoading.totalFreeItems || 0) - existing.items.reduce((a, b) => a + (b.freeQuantity || 0), 0)),
-            totalSalesAmount: round2(Math.max(0, (activeLoading.totalSalesAmount || 0) - existing.netTotal)),
-            cashCollected: round2(Math.max(0, (activeLoading.cashCollected || 0) - cashPart)),
-            creditGiven: round2(Math.max(0, (activeLoading.creditGiven || 0) - (existing.balanceAmount || 0)))
-          }
-        });
-      }
-
-      // 3. Goods the customer returned on this bill go back off our books
-      for (const ret of existing.returns) {
-        if ((ret.quantity || 0) <= 0) continue;
-        const isResale = ret.returnType === 'RESALE';
-        if (isResale && backToLorry) {
-          // Good returns on an open trip were put on the lorry, so they come off the lorry
-          await tx.lorryStock.upsert({
-            where: { lorryId_productId: { lorryId: existing.lorryId!, productId: ret.productId } },
-            update: { quantity: { decrement: ret.quantity } },
-            create: { lorryId: existing.lorryId!, productId: ret.productId, quantity: -ret.quantity, freeQuantity: 0 }
-          });
-          continue;
-        }
-        await tx.product.update({
-          where: { id: ret.productId },
-          data: isResale
-            ? { currentStock: { decrement: ret.quantity } }
-            : { damageStock: { decrement: ret.quantity } }
-        });
-        await tx.stockMovement.create({
-          data: {
-            productId: ret.productId,
-            type: isResale ? 'RETURN' : 'DAMAGE_RETURN',
-            quantity: -ret.quantity,
-            isFreeIssue: false,
-            referenceId: ref,
-            notes: `Bill ${ref} cancelled; customer return reversed`
-          }
-        });
-      }
-
-      // 4. Customer balance and return credit
-      if (!isWalkIn) {
-        const billGross = Math.max(0, (existing.subtotal || 0) - (existing.discountAmount || 0));
-        const surplusCredit = round2(Math.max(0, (existing.returnAmount || 0) - billGross));
-        const creditChange = round2((existing.appliedCreditAmount || 0) - surplusCredit);
-        const owed = round2(existing.balanceAmount || 0);
-        if (owed > 0 || creditChange !== 0) {
-          await tx.customer.update({
-            where: { id: existing.customerId },
-            data: {
-              outstandingBalance: owed > 0 ? { decrement: owed } : undefined,
-              returnCreditBalance: creditChange !== 0 ? { increment: creditChange } : undefined
-            }
-          });
-        }
-      }
-
-      // 5. Empty bottle balance
-      const bottleDelta =
-        (existing.deliveredBottles || 0) -
-        (existing.returnedGoodBottles || 0) -
-        (existing.damagedBottles || 0) -
-        (existing.missingBottles || 0);
-      const hadBottles =
-        (existing.deliveredBottles || 0) + (existing.returnedGoodBottles || 0) +
-        (existing.damagedBottles || 0) + (existing.missingBottles || 0) + (existing.retainedBottles || 0) > 0;
-      if (hadBottles && !isWalkIn) {
-        const newBottleBalance = Math.max(0, (existing.customer.emptyBottleBalance || 0) - bottleDelta);
-        await tx.customer.update({
-          where: { id: existing.customerId },
-          data: { emptyBottleBalance: newBottleBalance }
-        });
-        await tx.customerBottleTransaction.create({
-          data: {
-            customerId: existing.customerId,
-            orderId: existing.id,
-            lorryId: existing.lorryId,
-            userId: req.authUser?.id || null,
-            type: 'MANUAL_ADJUSTMENT',
-            balanceAfter: newBottleBalance,
-            notes: `Bill ${ref} cancelled; bottle movement on that bill reversed`
-          }
-        });
-      }
-
-      // 6. Pre-orders this bill fulfilled are open again
-      await tx.preOrder.updateMany({
-        where: { fulfilledOrderId: existing.id },
-        data: { status: 'PENDING', fulfilledOrderId: null, fulfilledAt: null }
-      });
+      await reverseBillTx(tx, existing, req.authUser?.id || null, 'cancelled');
 
       const who = req.authUser ? (await tx.user.findUnique({ where: { id: req.authUser.id } }))?.fullName : null;
       const cancelNote = `[Cancelled ${lkDateDash(new Date())} by ${who || 'admin'}${typeof reason === 'string' && reason.trim() ? `: ${reason.trim()}` : ''}]`;
@@ -8500,6 +8514,357 @@ app.patch('/api/orders/:id/status', async (req: Request, res: Response) => {
       include: { customer: true, lorry: true, route: true, items: { include: { product: true } }, returns: { include: { product: true } } }
     });
     res.json(full || updated);
+  } catch (error: any) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// The open day sheet a lorry bill belongs to. While it is open, the bill's goods move on the
+// lorry; once it is settled the lorry's stock is back in the warehouse, so they move there.
+async function openSheetForBill(tx: any, order: any) {
+  if (!order.lorryId) return null;
+  return tx.lorryLoading.findFirst({
+    where: {
+      lorryId: order.lorryId,
+      status: { in: ['LOADED', 'IN_TRANSIT'] },
+      date: { lte: order.createdAt }
+    },
+    orderBy: { date: 'desc' },
+    include: { items: true }
+  });
+}
+
+const fullBillInclude = {
+  customer: true,
+  lorry: true,
+  route: true,
+  items: { include: { product: true } },
+  returns: { include: { product: true } },
+  allocations: { include: { payment: { select: { id: true, receiptNumber: true, paymentMethod: true, chequeStatus: true, amount: true } } } }
+};
+
+async function adminName(tx: any, userId?: string) {
+  if (!userId) return 'admin';
+  return (await tx.user.findUnique({ where: { id: userId } }))?.fullName || 'admin';
+}
+
+// Delete a bill (admin only). Everything it did is undone first: its stock goes back, the
+// customer's balance, return credit and bottle count are put back, lorry day-sheet figures
+// are corrected, and payment receipts made only for this bill are voided. A receipt that
+// also paid other bills must be voided by hand first, so other bills are never changed.
+app.delete('/api/orders/:id', oneAtATime(req => `bill-change:${req.params.id}`), async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can delete a bill.' });
+  }
+  const { id } = req.params;
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const existing = await tx.order.findUnique({
+        where: { id },
+        include: {
+          items: true,
+          returns: true,
+          customer: true,
+          allocations: { include: { payment: { include: { allocations: true } } } }
+        }
+      });
+      if (!existing) throw new Error('This bill was not found. It may already have been deleted.');
+
+      const voidedReceipts: string[] = [];
+      if (existing.status !== 'CANCELLED') {
+        if (existing.items.length === 0) {
+          throw new Error('This bill only has customer returns. Its credit may already have paid other bills, so it cannot be deleted. Enter a correcting bill instead.');
+        }
+
+        const payments = new Map<string, any>();
+        for (const a of existing.allocations) if (a.payment) payments.set(a.payment.id, a.payment);
+        const shared = [...payments.values()].filter(p => p.allocations.some((x: any) => x.orderId !== id));
+        if (shared.length > 0) {
+          const nums = shared.map(p => p.receiptNumber).join(', ');
+          throw new Error(
+            `Receipt ${nums} also paid other bills. Void ${shared.length > 1 ? 'those receipts' : 'that receipt'} ` +
+            `in the customer's payment history first, then delete this bill.`
+          );
+        }
+
+        let voidedTotal = 0;
+        for (const p of payments.values()) {
+          await voidCustomerPaymentTx(tx, p);
+          voidedReceipts.push(p.receiptNumber);
+          if (p.chequeStatus !== 'BOUNCED') voidedTotal = round2(voidedTotal + (p.amount || 0));
+        }
+        // Walk-in bills never add to the shared walk-in account's balance, so the void must not either
+        if (existing.customer.code === 'WALK-IN' && voidedTotal > 0) {
+          await tx.customer.update({ where: { id: existing.customerId }, data: { outstandingBalance: { decrement: voidedTotal } } });
+        }
+
+        const fresh = await tx.order.findUniqueOrThrow({ where: { id }, include: { items: true, returns: true, customer: true } });
+        if (fresh.customer.code !== 'WALK-IN') {
+          const billGross = Math.max(0, (fresh.subtotal || 0) - (fresh.discountAmount || 0));
+          const surplus = round2(Math.max(0, (fresh.returnAmount || 0) - billGross));
+          const creditChange = round2((fresh.appliedCreditAmount || 0) - surplus);
+          if (creditChange < 0 && (fresh.customer.returnCreditBalance || 0) + creditChange < -0.005) {
+            throw new Error('The return credit from this bill has already been used on other bills, so it cannot be deleted. Enter a correcting bill instead.');
+          }
+        }
+        await reverseBillTx(tx, fresh, req.authUser?.id || null, 'deleted');
+      }
+
+      await tx.customerVisit.updateMany({ where: { orderId: id }, data: { orderId: null } });
+      await tx.order.delete({ where: { id } });
+      return { orderNumber: existing.orderNumber, voidedReceipts };
+    }, { timeout: 30000 });
+
+    const extra = result.voidedReceipts.length > 0 ? ` Receipt ${result.voidedReceipts.join(', ')} was voided with it.` : '';
+    res.json({
+      deleted: true,
+      orderNumber: result.orderNumber,
+      voidedReceipts: result.voidedReceipts,
+      message: `Bill ${result.orderNumber} deleted. Its stock and amounts have been reversed.${extra}`
+    });
+  } catch (error: any) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Edit a saved bill (admin only): change its sold lines (products, quantities, free issues,
+// prices, line discounts), the bill discount, the cash paid when it was billed and the paper
+// bill number. Only the difference is applied: extra goods are taken from stock, goods taken
+// off the bill go back, and the customer's balance and the lorry's day sheet move by the
+// change. Customer returns and bottles on the bill stay as they are.
+app.put('/api/orders/:id', oneAtATime(req => `bill-change:${req.params.id}`), async (req: Request, res: Response) => {
+  if (req.authUser?.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'Only an administrator can edit a bill.' });
+  }
+  const { id } = req.params;
+  const { items, billDiscountAmount, cashPaid, paperBillNumber, reason } = req.body || {};
+  if (!Array.isArray(items)) {
+    return res.status(400).json({ error: 'The bill lines are missing.' });
+  }
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      const existing = await tx.order.findUnique({
+        where: { id },
+        include: { items: true, returns: true, customer: true, allocations: { include: { payment: true } } }
+      });
+      if (!existing) throw new Error('This bill was not found. It may have been deleted.');
+      if (existing.status === 'CANCELLED') throw new Error('A cancelled bill cannot be edited.');
+      if (existing.items.length === 0) {
+        throw new Error('This bill only has customer returns, so it cannot be edited. Enter a correcting bill instead.');
+      }
+      const isWalkIn = existing.customer.code === 'WALK-IN';
+      const ref = existing.orderNumber;
+
+      // 1. The new lines
+      const newLines: any[] = [];
+      for (const it of items) {
+        const productId = String(it?.productId || '');
+        const qty = wholeQty(it?.quantity);
+        const freeQty = wholeQty(it?.freeQuantity);
+        if (qty + freeQty <= 0) continue;
+        const product = await tx.product.findUnique({ where: { id: productId } });
+        if (!product) throw new Error('A product on this bill could not be found.');
+        const priceIn = parseFloat(it?.unitPrice);
+        const unitPrice = !isNaN(priceIn) && priceIn >= 0 ? round2(priceIn) : product.unitPrice;
+        const gross = round2(unitPrice * qty);
+        const discIn = parseFloat(it?.discountAmount);
+        const discountAmount = round2(Math.min(gross, !isNaN(discIn) && discIn > 0 ? discIn : 0));
+        const oldLine = existing.items.find((l: any) => l.productId === productId);
+        newLines.push({
+          productId,
+          quantity: qty,
+          freeQuantity: freeQty,
+          unitPrice,
+          discountPercent: gross > 0 ? round2((discountAmount / gross) * 100) : 0,
+          discountAmount,
+          lineTotal: round2(gross - discountAmount),
+          // A line kept on the bill keeps the cost it was sold at; a new line takes today's cost
+          unitCost: oldLine ? (oldLine.unitCost ?? product.costPrice ?? 0) : (product.costPrice || 0)
+        });
+      }
+      if (newLines.length === 0) {
+        throw new Error('A bill needs at least one item. To remove the whole bill, use Delete bill.');
+      }
+
+      // 2. Stock: only the difference moves
+      const sheet = await openSheetForBill(tx, existing);
+      const sumBy = (lines: any[]) => {
+        const m = new Map<string, { q: number; f: number }>();
+        for (const l of lines) {
+          const c = m.get(l.productId) || { q: 0, f: 0 };
+          c.q += l.quantity || 0;
+          c.f += l.freeQuantity || 0;
+          m.set(l.productId, c);
+        }
+        return m;
+      };
+      const oldM = sumBy(existing.items);
+      const newM = sumBy(newLines);
+      let dSold = 0;
+      let dFree = 0;
+      for (const pid of new Set([...oldM.keys(), ...newM.keys()])) {
+        const o = oldM.get(pid) || { q: 0, f: 0 };
+        const n = newM.get(pid) || { q: 0, f: 0 };
+        const dq = n.q - o.q;
+        const df = n.f - o.f;
+        if (dq === 0 && df === 0) continue;
+        dSold += dq;
+        dFree += df;
+        const product = await tx.product.findUniqueOrThrow({ where: { id: pid } });
+        const backQty = Math.max(0, -dq);
+        const backFree = Math.max(0, -df);
+        const outQty = Math.max(0, dq);
+        const outFree = Math.max(0, df);
+
+        if (sheet) {
+          const ls = await tx.lorryStock.findUnique({ where: { lorryId_productId: { lorryId: existing.lorryId!, productId: pid } } });
+          const availReg = (ls?.quantity || 0) + backQty;
+          const availFree = (ls?.freeQuantity || 0) + backFree;
+          if (outQty + outFree > 0 && availReg + availFree < outQty + outFree) {
+            throw new Error(`Not enough "${product.name}" on the lorry for this change. On the lorry: ${Math.max(0, availReg + availFree)}, extra needed: ${outQty + outFree}.`);
+          }
+          const fromFree = Math.min(Math.max(0, availFree), outFree);
+          const fromReg = outQty + (outFree - fromFree);
+          await tx.lorryStock.upsert({
+            where: { lorryId_productId: { lorryId: existing.lorryId!, productId: pid } },
+            update: { quantity: { increment: backQty - fromReg }, freeQuantity: { increment: backFree - fromFree } },
+            create: { lorryId: existing.lorryId!, productId: pid, quantity: backQty - fromReg, freeQuantity: backFree - fromFree }
+          });
+          const li = sheet.items.find((x: any) => x.productId === pid);
+          if (li) {
+            await tx.lorryLoadingItem.update({
+              where: { id: li.id },
+              data: { soldQty: Math.max(0, (li.soldQty || 0) + dq), freeQty: Math.max(0, (li.freeQty || 0) + df) }
+            });
+          } else if (dq > 0 || df > 0) {
+            await tx.lorryLoadingItem.create({
+              data: { loadingId: sheet.id, productId: pid, loadedQty: 0, loadedFreeQty: 0, soldQty: Math.max(0, dq), freeQty: Math.max(0, df) }
+            });
+          }
+        } else {
+          const availReg = (product.currentStock || 0) + backQty;
+          const availFree = (product.freeStock || 0) + backFree;
+          if (outQty + outFree > 0 && availReg + availFree < outQty + outFree) {
+            throw new Error(`Not enough "${product.name}" in the warehouse for this change. In stock: ${Math.max(0, availReg + availFree)}, extra needed: ${outQty + outFree}.`);
+          }
+          const fromFree = Math.min(Math.max(0, availFree), outFree);
+          const fromReg = outQty + (outFree - fromFree);
+          await tx.product.update({
+            where: { id: pid },
+            data: { currentStock: { increment: backQty - fromReg }, freeStock: { increment: backFree - fromFree } }
+          });
+          const moves: [number, boolean, string, string][] = [
+            [backQty, false, 'RETURN', `Bill ${ref} edited; ${backQty} fewer sold, back to warehouse`],
+            [backFree, true, 'RETURN', `Bill ${ref} edited; ${backFree} fewer free, back to warehouse`],
+            [-fromReg, false, 'OUTBOUND', `Bill ${ref} edited; ${fromReg} more sold`],
+            [-fromFree, true, 'OUTBOUND', `Bill ${ref} edited; ${fromFree} more free issue`]
+          ];
+          for (const [quantity, isFreeIssue, type, notes] of moves) {
+            if (quantity === 0) continue;
+            await tx.stockMovement.create({ data: { productId: pid, type, quantity, isFreeIssue, referenceId: ref, notes } });
+          }
+        }
+      }
+
+      // 3. New totals. Returns, used return credit and bottle charges stay as they were.
+      const subtotal = round2(newLines.reduce((a, l) => a + l.unitPrice * l.quantity, 0));
+      const itemDisc = round2(newLines.reduce((a, l) => a + l.discountAmount, 0));
+      const afterItem = Math.max(0, round2(subtotal - itemDisc));
+      const oldItemDisc = round2(existing.items.reduce((a: number, l: any) => a + (l.discountAmount || 0), 0));
+      const oldBillDisc = Math.max(0, round2((existing.discountAmount || 0) - oldItemDisc));
+      const bdIn = parseFloat(billDiscountAmount);
+      const billDisc = round2(Math.min(afterItem, !isNaN(bdIn) && bdIn >= 0 ? bdIn : oldBillDisc));
+      const totalDiscount = round2(itemDisc + billDisc);
+      const discountPercentage = afterItem > 0 ? round2((billDisc / afterItem) * 100) : 0;
+      const returnAmount = existing.returnAmount || 0;
+      const netBeforeCredit = round2(Math.max(0, subtotal - totalDiscount - returnAmount));
+      const netTotal = round2(Math.max(0, netBeforeCredit - (existing.appliedCreditAmount || 0)) + (existing.bottleChargeAmount || 0));
+
+      // 4. Payments. Receipts stay as they are; the cash paid when billing can be changed.
+      const liveAllocs = existing.allocations.filter((a: any) => a.payment?.chequeStatus !== 'BOUNCED');
+      const receiptsPaid = round2(liveAllocs.reduce((a: number, x: any) => a + (x.amount || 0), 0));
+      if (netTotal + 0.005 < receiptsPaid) {
+        const nums = Array.from(new Set(liveAllocs.map((a: any) => a.payment?.receiptNumber).filter(Boolean))).join(', ');
+        throw new Error(
+          `Rs. ${receiptsPaid.toFixed(2)} has already been paid on this bill (receipt ${nums}). ` +
+          `The new total, Rs. ${netTotal.toFixed(2)}, cannot be less than that. Void the receipt in the customer's payment history first.`
+        );
+      }
+      const isCheque = existing.paymentMethod === 'CHEQUE';
+      const oldBillCash = round2(Math.max(0, (existing.paidAmount || 0) - receiptsPaid));
+      const cashIn = parseFloat(cashPaid);
+      let newBillCash = isCheque ? oldBillCash : (!isNaN(cashIn) && cashIn >= 0 ? round2(cashIn) : oldBillCash);
+      newBillCash = round2(Math.min(newBillCash, Math.max(0, netTotal - receiptsPaid)));
+      const paidAmount = round2(receiptsPaid + newBillCash);
+      const { balance: balanceAmount, status: paymentStatus } = billPaymentState(netTotal, paidAmount);
+      const paymentMethod = isCheque ? 'CHEQUE' : (newBillCash > 0 ? 'CASH' : (receiptsPaid > 0 ? existing.paymentMethod : 'CREDIT'));
+
+      // 5. Customer balance and return credit move by the change
+      if (!isWalkIn) {
+        const dBalance = round2(balanceAmount - (existing.balanceAmount || 0));
+        const oldGross = Math.max(0, (existing.subtotal || 0) - (existing.discountAmount || 0));
+        const oldSurplus = round2(Math.max(0, returnAmount - oldGross));
+        const newSurplus = round2(Math.max(0, returnAmount - Math.max(0, subtotal - totalDiscount)));
+        const dReturnCredit = round2(newSurplus - oldSurplus);
+        if (dReturnCredit < 0 && (existing.customer.returnCreditBalance || 0) + dReturnCredit < -0.005) {
+          throw new Error('This change would take back return credit the customer has already used on other bills.');
+        }
+        if (dBalance !== 0 || dReturnCredit !== 0) {
+          await tx.customer.update({
+            where: { id: existing.customerId },
+            data: {
+              outstandingBalance: dBalance !== 0 ? { increment: dBalance } : undefined,
+              returnCreditBalance: dReturnCredit !== 0 ? { increment: dReturnCredit } : undefined
+            }
+          });
+        }
+      }
+
+      // 6. The lorry's open day sheet, so day-end stock and cash still add up
+      if (sheet) {
+        const dNet = round2(netTotal - (existing.netTotal || 0));
+        const dCash = isCheque ? 0 : round2(newBillCash - oldBillCash);
+        const dCreditGiven = isCheque
+          ? round2(balanceAmount - (existing.balanceAmount || 0))
+          : round2((netTotal - newBillCash) - ((existing.netTotal || 0) - oldBillCash));
+        await tx.lorryLoading.update({
+          where: { id: sheet.id },
+          data: {
+            totalSoldItems: Math.max(0, (sheet.totalSoldItems || 0) + dSold),
+            totalFreeItems: Math.max(0, (sheet.totalFreeItems || 0) + dFree),
+            totalSalesAmount: round2(Math.max(0, (sheet.totalSalesAmount || 0) + dNet)),
+            cashCollected: round2(Math.max(0, (sheet.cashCollected || 0) + dCash)),
+            creditGiven: round2(Math.max(0, (sheet.creditGiven || 0) + dCreditGiven))
+          }
+        });
+      }
+
+      // 7. Save the bill with a note of who changed it
+      const who = await adminName(tx, req.authUser?.id);
+      const editNote = `[Edited ${lkDateDash(new Date())} by ${who}${typeof reason === 'string' && reason.trim() ? `: ${reason.trim()}` : ''}; was Rs. ${(existing.netTotal || 0).toFixed(2)}]`;
+      await tx.orderItem.deleteMany({ where: { orderId: id } });
+      await tx.order.update({
+        where: { id },
+        data: {
+          subtotal,
+          discountPercentage,
+          discountAmount: totalDiscount,
+          netTotal,
+          paidAmount,
+          cashReceived: isCheque ? existing.cashReceived : paidAmount,
+          balanceAmount,
+          paymentStatus,
+          paymentMethod,
+          paperBillNumber: typeof paperBillNumber === 'string' ? (paperBillNumber.trim() || null) : existing.paperBillNumber,
+          notes: existing.notes ? `${existing.notes} | ${editNote}` : editNote,
+          items: { create: newLines }
+        }
+      });
+    }, { timeout: 30000 });
+
+    const full = await prisma.order.findUnique({ where: { id }, include: fullBillInclude });
+    res.json(full);
   } catch (error: any) {
     res.status(400).json({ error: error.message });
   }

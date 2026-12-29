@@ -18,6 +18,7 @@ import { CustomerPayment, Order } from '../types';
 import { ChequeService, ChequeStats } from '../services/api';
 import { useCurrency } from '../context/CurrencyContext';
 import { localDateStr } from '../utils/dates';
+import { BILLS_CHANGED_EVENT } from '../components/InvoiceModal';
 
 interface ChequesProps {
   onViewInvoice?: (order: Order) => void;
@@ -77,6 +78,13 @@ export const Cheques: React.FC<ChequesProps> = ({ onViewInvoice }) => {
 
   useEffect(() => {
     loadData();
+  }, []);
+
+  // A bill deleted in the bill viewer may have taken its cheque with it
+  useEffect(() => {
+    const reload = () => { loadData(); };
+    window.addEventListener(BILLS_CHANGED_EVENT, reload);
+    return () => window.removeEventListener(BILLS_CHANGED_EVENT, reload);
   }, []);
 
   // Filtered Cheques
