@@ -397,7 +397,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
                 type="text"
                 value={serverInputUrl}
                 onChange={(e) => setServerInputUrl(e.target.value)}
-                placeholder="http://192.168.201.15:4812"
+                placeholder={DEFAULT_MOBILE_SERVER_URL}
                 className="w-full text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 focus:outline-none focus:border-blue-600 focus:bg-white"
               />
             </div>
@@ -406,6 +406,13 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
             <div className="space-y-1">
               <span className="text-[10px] text-slate-400 font-semibold uppercase">Presets:</span>
               <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setServerInputUrl(DEFAULT_MOBILE_SERVER_URL)}
+                  className="text-[11px] px-2 py-1 bg-blue-50 hover:bg-blue-100 rounded font-mono text-blue-700 cursor-pointer"
+                >
+                  Cloud server (default)
+                </button>
                 <button
                   type="button"
                   onClick={() => setServerInputUrl('http://192.168.201.15:4812')}

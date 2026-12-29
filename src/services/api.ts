@@ -51,7 +51,8 @@ import { Capacitor } from '@capacitor/core';
 import { getAuthToken, clearAuthSession, AUTH_EXPIRED_EVENT } from './authSession';
 import { localDateStr } from '../utils/dates';
 
-export const DEFAULT_MOBILE_SERVER_URL = 'http://192.168.201.15:4812';
+// The live server on Railway. The phone app uses it unless the server address is changed on the login screen.
+export const DEFAULT_MOBILE_SERVER_URL = 'https://m-and-s.up.railway.app';
 
 export function getCustomServerUrl(): string {
   if (typeof window === 'undefined') return '';
